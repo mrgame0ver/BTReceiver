@@ -44,6 +44,7 @@ Nhấn nút đóng `[X]` hoặc thu nhỏ `[_]` để ẩn gọn ứng dụng xu
 - **Nhận diện mất sóng tức thì (`< 0.3 giây`)**: Theo dõi trực tiếp liên kết phần cứng `BluetoothDevice.ConnectionStatusChanged` để cập nhật trạng thái ngay khoảnh khắc điện thoại tắt Bluetooth hoặc ra khỏi vùng phủ sóng.
 - **Tự động cứu kẹt âm thanh & Tự chuyển theo Tai nghe/Loa mới (`AudioStreamWatchdog`)**: Khắc phục triệt để lỗi kinh điển của Windows `Audiosrv` (*báo đã kết nối nhưng phát video không lên tiếng*), đồng thời tự động chuyển luồng nhạc điện thoại sang tai nghe hoặc loa mới ngay khi bạn cắm/rút thiết bị âm thanh trên PC.
 - **Thanh chỉnh âm lượng riêng cho điện thoại (`0–100%`)**: Kéo chuột hoặc lăn con lăn chuột để tăng/giảm/tắt tiếng điện thoại mượt tức thì (`0ms` độ trễ), độc lập hoàn toàn với âm lượng game hay phần mềm trên máy tính.
+- **Tự cập nhật trực tiếp ngay trong ứng dụng qua GitHub**: Kiểm tra bản mới bằng `WinHTTP` gốc của Windows, tự động xác thực kiến trúc thực thi PE (`x64` / `ARM64`), tải về và tự thay thế nóng file `.exe` chỉ với 1 lần nhấn mà không cần cài lại thủ công.
 - **Hỗ trợ 8 ngôn ngữ**: Mặc định **English**, chuyển đổi tức thì sang **Tiếng Việt, 日本語, 한국어, 简体中文, Español, Deutsch, Français**.
 
 <p align="center">

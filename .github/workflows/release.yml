@@ -43,6 +43,10 @@ jobs:
           $stage = "BTReceiver-windows-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/BTReceiver.exe" "$stage/BTReceiver.exe"
+          Copy-Item "target/${{ matrix.target }}/release/BTReceiver.exe" "BTReceiver-${{ matrix.arch }}.exe"
+          if ("${{ matrix.arch }}" -eq "x64") {
+            Copy-Item "target/${{ matrix.target }}/release/BTReceiver.exe" "BTReceiver.exe"
+          }
           Copy-Item "LICENSE" "$stage/LICENSE"
           Copy-Item "README.md" "$stage/README.md"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
@@ -53,11 +57,21 @@ jobs:
           name: BTReceiver-windows-${{ matrix.arch }}
           path: BTReceiver-windows-${{ matrix.arch }}.zip
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release (x64)
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.arch == 'x64'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            BTReceiver-windows-${{ matrix.arch }}.zip
-            target/${{ matrix.target }}/release/BTReceiver.exe
+            BTReceiver.exe
+            BTReceiver-x64.exe
+            BTReceiver-windows-x64.zip
+          generate_release_notes: true
+
+      - name: Publish GitHub Release (arm64)
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.arch == 'arm64'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            BTReceiver-arm64.exe
+            BTReceiver-windows-arm64.zip
           generate_release_notes: true

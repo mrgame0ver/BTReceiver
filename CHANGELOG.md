@@ -2,6 +2,11 @@
 
 All notable changes to **BTReceiver** will be documented in this file.
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **In-App Direct GitHub Self-Updater** (`src/updater.rs`): Check, download, PE-verify (`x64` / `ARM64` CPU header validation), and hot-replace the running `BTReceiver.exe` directly from GitHub Releases via native Windows `WinHTTP` — zero external installer or heavy HTTP runtime required.
+
 ## [1.1.1] - 2026-12-18
 
 ### Changed & Fixed

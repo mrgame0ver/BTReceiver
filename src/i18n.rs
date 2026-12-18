@@ -103,6 +103,16 @@ pub struct Strings {
     pub tooltip_waiting: &'static str,
     pub tooltip_idle: &'static str,
     pub fallback_device_name: &'static str,
+    pub tray_check_update: &'static str,
+    pub tray_checking_update: &'static str,
+    pub tray_updating: &'static str,
+    pub tray_update_ready_prefix: &'static str,
+    pub upd_title: &'static str,
+    pub upd_latest_msg: &'static str,
+    pub upd_available_prefix: &'static str,
+    pub upd_current_prefix: &'static str,
+    pub upd_ask_install: &'static str,
+    pub upd_error_prefix: &'static str,
 }
 
 static EN: Strings = Strings {
@@ -130,6 +140,16 @@ static EN: Strings = Strings {
     tooltip_waiting: "BTReceiver - Waiting for device",
     tooltip_idle: "BTReceiver - Idle",
     fallback_device_name: "Bluetooth Device",
+    tray_check_update: "Check for Updates...",
+    tray_checking_update: "Checking for updates...",
+    tray_updating: "Updating...",
+    tray_update_ready_prefix: "Update to v",
+    upd_title: "BTReceiver Update",
+    upd_latest_msg: "You are already using the latest version",
+    upd_available_prefix: "A new version is available: v",
+    upd_current_prefix: "Current version: v",
+    upd_ask_install: "Download and update automatically now?",
+    upd_error_prefix: "Update check failed:\n",
 };
 
 static VI: Strings = Strings {
@@ -157,6 +177,16 @@ static VI: Strings = Strings {
     tooltip_waiting: "BTReceiver - Tự động chờ kết nối",
     tooltip_idle: "BTReceiver - Chưa kết nối",
     fallback_device_name: "Thiết bị Bluetooth",
+    tray_check_update: "Kiểm tra cập nhật...",
+    tray_checking_update: "Đang kiểm tra cập nhật...",
+    tray_updating: "Đang cập nhật...",
+    tray_update_ready_prefix: "Cập nhật lên v",
+    upd_title: "Cập nhật BTReceiver",
+    upd_latest_msg: "Bạn đang sử dụng phiên bản mới nhất",
+    upd_available_prefix: "Đã có phiên bản mới: v",
+    upd_current_prefix: "Phiên bản hiện tại: v",
+    upd_ask_install: "Bạn có muốn tự động tải về và cập nhật ngay bây giờ không?",
+    upd_error_prefix: "Không thể cập nhật:\n",
 };
 
 static JA: Strings = Strings {
@@ -184,6 +214,16 @@ static JA: Strings = Strings {
     tooltip_waiting: "BTReceiver - 自動接続待機中",
     tooltip_idle: "BTReceiver - 待機中",
     fallback_device_name: "Bluetooth デバイス",
+    tray_check_update: "アップデートを確認...",
+    tray_checking_update: "アップデートを確認中...",
+    tray_updating: "更新中...",
+    tray_update_ready_prefix: "v",
+    upd_title: "BTReceiver アップデート",
+    upd_latest_msg: "最新バージョンを使用しています",
+    upd_available_prefix: "新しいバージョンが利用可能です: v",
+    upd_current_prefix: "現在のバージョン: v",
+    upd_ask_install: "今すぐダウンロードして自動更新しますか？",
+    upd_error_prefix: "更新エラー:\n",
 };
 
 static KO: Strings = Strings {
@@ -211,6 +251,16 @@ static KO: Strings = Strings {
     tooltip_waiting: "BTReceiver - 자동 연결 대기 중",
     tooltip_idle: "BTReceiver - 대기 중",
     fallback_device_name: "Bluetooth 기기",
+    tray_check_update: "업데이트 확인...",
+    tray_checking_update: "업데이트 확인 중...",
+    tray_updating: "업데이트 중...",
+    tray_update_ready_prefix: "업데이트: v",
+    upd_title: "BTReceiver 업데이트",
+    upd_latest_msg: "이미 최신 버전을 사용 중입니다",
+    upd_available_prefix: "새 버전을 사용할 수 있습니다: v",
+    upd_current_prefix: "현재 버전: v",
+    upd_ask_install: "지금 다운로드하여 자동으로 업데이트하시겠습니까?",
+    upd_error_prefix: "업데이트 오류:\n",
 };
 
 static ZH: Strings = Strings {
@@ -238,6 +288,16 @@ static ZH: Strings = Strings {
     tooltip_waiting: "BTReceiver - 等待设备连接",
     tooltip_idle: "BTReceiver - 空闲",
     fallback_device_name: "蓝牙设备",
+    tray_check_update: "检查更新...",
+    tray_checking_update: "正在检查更新...",
+    tray_updating: "正在更新...",
+    tray_update_ready_prefix: "更新至 v",
+    upd_title: "BTReceiver 更新",
+    upd_latest_msg: "当前已是最新版本",
+    upd_available_prefix: "发现新版本: v",
+    upd_current_prefix: "当前版本: v",
+    upd_ask_install: "是否立即自动下载并更新？",
+    upd_error_prefix: "更新失败:\n",
 };
 
 static ES: Strings = Strings {
@@ -265,6 +325,16 @@ static ES: Strings = Strings {
     tooltip_waiting: "BTReceiver - Esperando dispositivo",
     tooltip_idle: "BTReceiver - Inactivo",
     fallback_device_name: "Dispositivo Bluetooth",
+    tray_check_update: "Buscar actualizaciones...",
+    tray_checking_update: "Buscando actualizaciones...",
+    tray_updating: "Actualizando...",
+    tray_update_ready_prefix: "Actualizar a v",
+    upd_title: "Actualización de BTReceiver",
+    upd_latest_msg: "Ya estás usando la última versión",
+    upd_available_prefix: "Nueva versión disponible: v",
+    upd_current_prefix: "Versión actual: v",
+    upd_ask_install: "¿Descargar y actualizar automáticamente ahora?",
+    upd_error_prefix: "Error al actualizar:\n",
 };
 
 static DE: Strings = Strings {
@@ -292,6 +362,16 @@ static DE: Strings = Strings {
     tooltip_waiting: "BTReceiver - Warte auf Gerät",
     tooltip_idle: "BTReceiver - Bereit",
     fallback_device_name: "Bluetooth-Gerät",
+    tray_check_update: "Nach Updates suchen...",
+    tray_checking_update: "Suche nach Updates...",
+    tray_updating: "Aktualisiere...",
+    tray_update_ready_prefix: "Update auf v",
+    upd_title: "BTReceiver-Update",
+    upd_latest_msg: "Sie verwenden bereits die neueste Version",
+    upd_available_prefix: "Neue Version verfügbar: v",
+    upd_current_prefix: "Aktuelle Version: v",
+    upd_ask_install: "Jetzt herunterladen und automatisch aktualisieren?",
+    upd_error_prefix: "Update fehlgeschlagen:\n",
 };
 
 static FR: Strings = Strings {
@@ -319,4 +399,14 @@ static FR: Strings = Strings {
     tooltip_waiting: "BTReceiver - En attente d'appareil",
     tooltip_idle: "BTReceiver - Inactif",
     fallback_device_name: "Appareil Bluetooth",
+    tray_check_update: "Rechercher des mises à jour...",
+    tray_checking_update: "Recherche de mises à jour...",
+    tray_updating: "Mise à jour...",
+    tray_update_ready_prefix: "Mettre à jour vers v",
+    upd_title: "Mise à jour BTReceiver",
+    upd_latest_msg: "Vous utilisez déjà la dernière version",
+    upd_available_prefix: "Nouvelle version disponible : v",
+    upd_current_prefix: "Version actuelle : v",
+    upd_ask_install: "Télécharger et mettre à jour automatiquement maintenant ?",
+    upd_error_prefix: "Échec de la mise à jour :\n",
 };

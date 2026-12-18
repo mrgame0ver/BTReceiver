@@ -6,6 +6,7 @@ mod config;
 mod i18n;
 mod icon;
 mod tray;
+mod updater;
 
 use audio_watchdog::SharedAudioControl;
 use bluetooth::{BtCommand, BtController, BtSnapshot, DeviceConnStatus, WM_BT_UPDATED};
@@ -16,15 +17,19 @@ use config::{
 use i18n::Language;
 use icon::create_status_icon;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tray::{
-    MENU_ID_DEVICE_BASE, MENU_ID_EXIT, MENU_ID_LANG_BASE, MENU_ID_OPEN_UI, MENU_ID_REFRESH,
-    MENU_ID_RESET_AUDIO, MENU_ID_TOGGLE_AUTO, MENU_ID_TOGGLE_MUTE, MENU_ID_TOGGLE_STARTUP,
-    TrayManager, WM_TRAYICON, show_language_dropdown, show_tray_context_menu,
+    MENU_ID_CHECK_UPDATE, MENU_ID_DEVICE_BASE, MENU_ID_EXIT, MENU_ID_LANG_BASE, MENU_ID_OPEN_UI,
+    MENU_ID_REFRESH, MENU_ID_RESET_AUDIO, MENU_ID_TOGGLE_AUTO, MENU_ID_TOGGLE_MUTE,
+    MENU_ID_TOGGLE_STARTUP, TrayManager, TrayUpdateState, WM_TRAYICON, show_language_dropdown,
+    show_tray_context_menu,
 };
-use windows::core::w;
+use updater::{ReleaseCandidate, UpdaterEvent, WM_UPDATER_EVENT};
+use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -47,9 +52,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, HWND_TOP, IDC_ARROW, IsIconic,
-    IsWindowVisible, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED,
+    DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, HWND_TOP, IDC_ARROW, IDYES,
+    IsIconic, IsWindowVisible, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED,
     SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
@@ -133,6 +138,7 @@ impl ThemePalette {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitZone {
     None,
+    UpdateBtn,
     LangBtn,
     RefreshBtn,
     DeviceActionBtn(usize),
@@ -175,7 +181,12 @@ struct UiApp {
     autostart_cached: bool,
     light_theme: bool,
     allow_real_quit: bool,
+    update_available: Option<ReleaseCandidate>,
+    update_checking: bool,
+    update_installing: bool,
 }
+
+static PENDING_RELAUNCH: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
 thread_local! {
     static APP_STATE: RefCell<Option<UiApp>> = const { RefCell::new(None) };
@@ -219,18 +230,33 @@ fn main() {
     }
 
     let msg_show_existing = unsafe { RegisterWindowMessageW(w!("BTReceiver_ShowExisting")) };
+    let after_update = std::env::args().any(|a| a == "--after-update");
 
-    let _single_mutex = unsafe {
-        let m = CreateMutexW(None, true, w!("Local\\BTReceiver_SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing_hwnd) = FindWindowW(w!("BTReceiverWndClass"), None) {
-                let _ = PostMessageW(existing_hwnd, msg_show_existing, WPARAM(0), LPARAM(0));
+    let single_mutex = unsafe {
+        let mut acquired = None;
+        let max_tries = if after_update { 35 } else { 1 };
+        for attempt in 0..max_tries {
+            let m = CreateMutexW(None, true, w!("Local\\BTReceiver_SingleInstance"));
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                acquired = m.ok();
+                break;
             }
-            return;
+            if let Ok(h) = m {
+                let _ = CloseHandle(h);
+            }
+            if after_update && attempt + 1 < max_tries {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            } else {
+                if let Ok(existing_hwnd) = FindWindowW(w!("BTReceiverWndClass"), None) {
+                    let _ = PostMessageW(existing_hwnd, msg_show_existing, WPARAM(0), LPARAM(0));
+                }
+                return;
+            }
         }
-        m
+        acquired
     };
 
+    updater::cleanup_old_binaries(after_update);
     sync_autostart_path_if_enabled();
 
     let start_in_tray = std::env::args().any(|a| a == "--tray" || a == "--minimized" || a == "-m");
@@ -263,6 +289,9 @@ fn main() {
             autostart_cached: is_autostart_enabled(),
             light_theme,
             allow_real_quit: false,
+            update_available: None,
+            update_checking: false,
+            update_installing: false,
         });
     });
 
@@ -357,6 +386,24 @@ fn main() {
         let _ = DestroyIcon(icon_idle);
         let _ = DestroyIcon(icon_connected);
     }
+
+    // Nhả hoàn toàn SingleInstance Mutex trước khi khởi chạy bản cập nhật mới
+    if let Some(h) = single_mutex {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+
+    if let Ok(mut guard) = PENDING_RELAUNCH.lock() {
+        if let Some((exe_path, start_hidden)) = guard.take() {
+            let mut cmd = std::process::Command::new(exe_path);
+            cmd.arg("--after-update");
+            if start_hidden {
+                cmd.arg("--tray");
+            }
+            let _ = cmd.spawn();
+        }
+    }
 }
 
 fn show_and_focus_window(hwnd: HWND) {
@@ -432,6 +479,224 @@ fn refresh_tray_tooltip() {
             }
         }
     });
+}
+
+fn to_wide_msg(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+fn show_msg_box(
+    hwnd: HWND,
+    title: &str,
+    body: &str,
+    flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
+    let wt = to_wide_msg(title);
+    let wb = to_wide_msg(body);
+    unsafe { MessageBoxW(hwnd, PCWSTR(wb.as_ptr()), PCWSTR(wt.as_ptr()), flags) }
+}
+
+fn current_language() -> Language {
+    clone_bt_snapshot().map(|s| s.language).unwrap_or_default()
+}
+
+fn current_tray_update_state() -> TrayUpdateState {
+    APP_STATE.with(|cell| {
+        if let Ok(opt) = cell.try_borrow() {
+            if let Some(app) = opt.as_ref() {
+                if app.update_installing {
+                    return TrayUpdateState::Installing;
+                }
+                if app.update_checking || updater::is_busy() {
+                    return TrayUpdateState::Checking;
+                }
+                if let Some(ref cand) = app.update_available {
+                    return TrayUpdateState::Available(cand.version.clone());
+                }
+            }
+        }
+        TrayUpdateState::Idle
+    })
+}
+
+fn trigger_update_action(hwnd: HWND) {
+    let existing_candidate = APP_STATE.with(|cell| {
+        if let Ok(opt) = cell.try_borrow() {
+            if let Some(app) = opt.as_ref() {
+                if app.update_installing || app.update_checking || updater::is_busy() {
+                    return Err(());
+                }
+                return Ok(app.update_available.clone());
+            }
+        }
+        Err(())
+    });
+
+    match existing_candidate {
+        Err(()) => {}
+        Ok(Some(cand)) => {
+            prompt_and_start_update(hwnd, cand);
+        }
+        Ok(None) => {
+            if updater::spawn_manual_check(hwnd) {
+                APP_STATE.with(|cell| {
+                    if let Ok(mut opt) = cell.try_borrow_mut() {
+                        if let Some(app) = opt.as_mut() {
+                            app.update_checking = true;
+                        }
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+        }
+    }
+}
+
+fn prompt_and_start_update(hwnd: HWND, cand: ReleaseCandidate) {
+    let tr = current_language().strings();
+    let msg = format!(
+        "{}{}\n{}{}\n\n{}",
+        tr.upd_available_prefix,
+        cand.version,
+        tr.upd_current_prefix,
+        updater::CURRENT_VERSION,
+        tr.upd_ask_install
+    );
+    let ans = show_msg_box(hwnd, tr.upd_title, &msg, MB_YESNO | MB_ICONINFORMATION);
+    if ans == IDYES && updater::spawn_download_and_apply(hwnd, cand) {
+        APP_STATE.with(|cell| {
+            if let Ok(mut opt) = cell.try_borrow_mut() {
+                if let Some(app) = opt.as_mut() {
+                    app.update_installing = true;
+                }
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+fn handle_updater_events(hwnd: HWND) {
+    let events = updater::drain_events();
+    if events.is_empty() {
+        return;
+    }
+
+    for ev in events {
+        match ev {
+            UpdaterEvent::CheckCompleted { silent, result } => {
+                match result {
+                    Ok(Some(cand)) => {
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut opt) = cell.try_borrow_mut() {
+                                if let Some(app) = opt.as_mut() {
+                                    app.update_checking = false;
+                                    app.update_available = Some(cand.clone());
+                                }
+                            }
+                        });
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        if !silent {
+                            prompt_and_start_update(hwnd, cand);
+                        }
+                    }
+                    Ok(None) => {
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut opt) = cell.try_borrow_mut() {
+                                if let Some(app) = opt.as_mut() {
+                                    app.update_checking = false;
+                                    app.update_available = None;
+                                }
+                            }
+                        });
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        if !silent {
+                            let tr = current_language().strings();
+                            let msg = format!(
+                                "{} (v{}).",
+                                tr.upd_latest_msg,
+                                updater::CURRENT_VERSION
+                            );
+                            let _ = show_msg_box(
+                                hwnd,
+                                tr.upd_title,
+                                &msg,
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                    }
+                    Err(err_msg) => {
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut opt) = cell.try_borrow_mut() {
+                                if let Some(app) = opt.as_mut() {
+                                    app.update_checking = false;
+                                }
+                            }
+                        });
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        if !silent {
+                            let tr = current_language().strings();
+                            let msg = format!("{}{}", tr.upd_error_prefix, err_msg);
+                            let _ = show_msg_box(
+                                hwnd,
+                                tr.upd_title,
+                                &msg,
+                                MB_OK | MB_ICONWARNING,
+                            );
+                        }
+                    }
+                }
+            }
+
+            UpdaterEvent::InstallCompleted { result } => match result {
+                Ok(exe_path) => {
+                    let start_hidden =
+                        unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+                    if let Ok(mut guard) = PENDING_RELAUNCH.lock() {
+                        *guard = Some((exe_path, start_hidden));
+                    }
+                    APP_STATE.with(|cell| {
+                        if let Ok(mut opt) = cell.try_borrow_mut() {
+                            if let Some(app) = opt.as_mut() {
+                                app.update_installing = false;
+                                app.allow_real_quit = true;
+                            }
+                        }
+                    });
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return;
+                }
+                Err(err_msg) => {
+                    APP_STATE.with(|cell| {
+                        if let Ok(mut opt) = cell.try_borrow_mut() {
+                            if let Some(app) = opt.as_mut() {
+                                app.update_installing = false;
+                            }
+                        }
+                    });
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    let tr = current_language().strings();
+                    let msg = format!("{}{}", tr.upd_error_prefix, err_msg);
+                    let _ = show_msg_box(hwnd, tr.upd_title, &msg, MB_OK | MB_ICONERROR);
+                }
+            },
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -513,7 +778,13 @@ unsafe extern "system" fn wnd_proc(
                     }
                 });
                 let _ = tx.send(BtCommand::SetNotifyHwnd(hwnd.0 as isize));
+                updater::spawn_startup_check(hwnd);
             }
+            LRESULT(0)
+        }
+
+        WM_UPDATER_EVENT => {
+            handle_updater_events(hwnd);
             LRESULT(0)
         }
 
@@ -626,8 +897,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     let muted = clone_audio_ctl().map(|c| c.is_muted()).unwrap_or(false);
+                    let upd_state = current_tray_update_state();
                     if let Some(snap) = clone_bt_snapshot() {
-                        let cmd = show_tray_context_menu(hwnd, &snap, muted);
+                        let cmd = show_tray_context_menu(hwnd, &snap, muted, &upd_state);
                         handle_tray_command(hwnd, cmd, &snap);
                     }
                 }
@@ -868,6 +1140,9 @@ fn handle_tray_command(hwnd: HWND, cmd: usize, snap: &BtSnapshot) {
                 let _ = tx.send(BtCommand::RefreshDevices);
             }
         }
+        MENU_ID_CHECK_UPDATE => {
+            trigger_update_action(hwnd);
+        }
         MENU_ID_TOGGLE_MUTE => {
             if let Some(ctl) = clone_audio_ctl() {
                 ctl.toggle_mute();
@@ -937,6 +1212,9 @@ fn handle_tray_command(hwnd: HWND, cmd: usize, snap: &BtSnapshot) {
 fn handle_ui_click(hwnd: HWND, zone: HitZone) {
     match zone {
         HitZone::None | HitZone::VolumeSlider => {}
+        HitZone::UpdateBtn => {
+            trigger_update_action(hwnd);
+        }
         HitZone::LangBtn => {
             let info = APP_STATE.with(|cell| {
                 cell.try_borrow().ok().and_then(|opt| {
@@ -1286,39 +1564,53 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let s = |v: i32| scale_px(v, dpi);
 
-    let (snap, cur_vol, cur_muted, hover_zone, pressed_zone, scroll_offset, autostart_on, light_theme) =
-        APP_STATE.with(|cell| {
-            if let Ok(opt) = cell.try_borrow() {
-                if let Some(app) = opt.as_ref() {
-                    let snap = app
-                        .bt
-                        .snapshot
-                        .lock()
-                        .map(|st| st.clone())
-                        .unwrap_or_default();
-                    return (
-                        snap,
-                        app.bt.audio_control.volume(),
-                        app.bt.audio_control.is_muted(),
-                        app.hover_zone.clone(),
-                        app.pressed_zone.clone(),
-                        app.scroll_offset,
-                        app.autostart_cached,
-                        app.light_theme,
-                    );
-                }
+    let (
+        snap,
+        cur_vol,
+        cur_muted,
+        hover_zone,
+        pressed_zone,
+        scroll_offset,
+        autostart_on,
+        light_theme,
+        upd_avail_ver,
+        upd_installing,
+    ) = APP_STATE.with(|cell| {
+        if let Ok(opt) = cell.try_borrow() {
+            if let Some(app) = opt.as_ref() {
+                let snap = app
+                    .bt
+                    .snapshot
+                    .lock()
+                    .map(|st| st.clone())
+                    .unwrap_or_default();
+                return (
+                    snap,
+                    app.bt.audio_control.volume(),
+                    app.bt.audio_control.is_muted(),
+                    app.hover_zone.clone(),
+                    app.pressed_zone.clone(),
+                    app.scroll_offset,
+                    app.autostart_cached,
+                    app.light_theme,
+                    app.update_available.as_ref().map(|c| c.version.clone()),
+                    app.update_installing,
+                );
             }
-            (
-                BtSnapshot::default(),
-                1.0,
-                false,
-                HitZone::None,
-                HitZone::None,
-                0,
-                false,
-                false,
-            )
-        });
+        }
+        (
+            BtSnapshot::default(),
+            1.0,
+            false,
+            HitZone::None,
+            HitZone::None,
+            0,
+            false,
+            false,
+            None,
+            false,
+        )
+    });
 
     let tr = snap.language.strings();
     let pal = ThemePalette::from_system(light_theme);
@@ -1362,14 +1654,57 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         bottom: top_y + top_h,
     };
 
+    let mut header_right_limit = lang_rc.left - s(6);
     let old_font = SelectObject(mem_dc, HGDIOBJ(font_regular.0));
+
+    if upd_installing || upd_avail_ver.is_some() {
+        let (upd_lbl, upd_w) = if upd_installing {
+            (tr.tray_updating.to_string(), s(86))
+        } else {
+            let v = upd_avail_ver.as_deref().unwrap_or("");
+            (format!("v{v} \u{2191}"), s(64))
+        };
+        let upd_rc = RECT {
+            left: lang_rc.left - upd_w - s(5),
+            top: top_y,
+            right: lang_rc.left - s(5),
+            bottom: top_y + top_h,
+        };
+        header_right_limit = upd_rc.left - s(6);
+
+        let fill = if hover_zone == HitZone::UpdateBtn && !upd_installing {
+            pal.btn_hover
+        } else {
+            pal.btn_bg
+        };
+        draw_box(mem_dc, upd_rc, s(4), fill, Some(pal.accent));
+        let txt_col = if upd_installing {
+            pal.text_secondary
+        } else {
+            pal.accent
+        };
+        draw_text_str(
+            mem_dc,
+            &upd_lbl,
+            upd_rc,
+            txt_col,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        if !upd_installing {
+            hits.push(HitRect {
+                rect: upd_rc,
+                zone: HitZone::UpdateBtn,
+            });
+        }
+    }
+
     draw_text_str(
         mem_dc,
         tr.header_devices,
         RECT {
             left: pad + s(2),
             top: top_y,
-            right: lang_rc.left - s(6),
+            right: header_right_limit,
             bottom: top_y + top_h,
         },
         pal.text_secondary,

@@ -24,9 +24,18 @@ pub const MENU_ID_TOGGLE_AUTO: usize = 2003;
 pub const MENU_ID_TOGGLE_STARTUP: usize = 2004;
 pub const MENU_ID_RESET_AUDIO: usize = 2005;
 pub const MENU_ID_TOGGLE_MUTE: usize = 2013;
+pub const MENU_ID_CHECK_UPDATE: usize = 2015;
 pub const MENU_ID_EXIT: usize = 2099;
 pub const MENU_ID_DEVICE_BASE: usize = 3000;
 pub const MENU_ID_LANG_BASE: usize = 4000;
+
+#[derive(Debug, Clone)]
+pub enum TrayUpdateState {
+    Idle,
+    Checking,
+    Installing,
+    Available(String),
+}
 
 pub struct TrayManager {
     hwnd: HWND,
@@ -181,7 +190,12 @@ pub fn show_language_dropdown(
     }
 }
 
-pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot, is_muted: bool) -> usize {
+pub fn show_tray_context_menu(
+    hwnd: HWND,
+    snap: &BtSnapshot,
+    is_muted: bool,
+    upd_state: &TrayUpdateState,
+) -> usize {
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return 0;
@@ -318,6 +332,26 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot, is_muted: bool) -> 
             MF_STRING,
             MENU_ID_REFRESH,
             PCWSTR(refresh_lbl.as_ptr()),
+        );
+
+        let (upd_flag, upd_text) = match upd_state {
+            TrayUpdateState::Idle => (MF_STRING, tr.tray_check_update.to_string()),
+            TrayUpdateState::Checking => (MF_STRING | MF_GRAYED, tr.tray_checking_update.to_string()),
+            TrayUpdateState::Installing => (MF_STRING | MF_GRAYED, tr.tray_updating.to_string()),
+            TrayUpdateState::Available(ver) => {
+                if snap.language == Language::Japanese {
+                    (MF_STRING, format!("v{ver} へ更新..."))
+                } else {
+                    (MF_STRING, format!("{}{ver}...", tr.tray_update_ready_prefix))
+                }
+            }
+        };
+        let upd_lbl = to_wide(&upd_text);
+        let _ = AppendMenuW(
+            hmenu,
+            upd_flag,
+            MENU_ID_CHECK_UPDATE,
+            PCWSTR(upd_lbl.as_ptr()),
         );
 
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
