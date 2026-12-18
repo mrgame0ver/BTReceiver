@@ -1,6 +1,7 @@
-use crate::audio_watchdog::AudioWatchdogHandle;
+use crate::audio_watchdog::{AudioStreamState, AudioWatchdogHandle};
 use crate::config::AppConfig;
 use crate::i18n::Language;
+use crate::media_control::{AvrcpMediaController, MediaAction, MediaMetadata};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -22,8 +23,6 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_BT_UPDATED: u32 = WM_APP + 10;
 
-/// Khoảng nghỉ chuẩn (1500ms) sau khi đóng một phiên AudioPlaybackConnection trước khi mở lại,
-/// đảm bảo Windows Audiosrv và Bluetooth Audio HAL trên điện thoại giải phóng hoàn toàn kênh cũ.
 const CLOSE_BARRIER_COOLDOWN: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +47,12 @@ pub struct BtSnapshot {
     pub language: Language,
     pub devices: Vec<BtDeviceItem>,
     pub auto_reconnect_enabled: bool,
+    pub global_hotkeys_enabled: bool,
     pub any_connected: bool,
     pub connected_names: Vec<String>,
     pub bt_unavailable: bool,
+    pub media: MediaMetadata,
+    pub audio: AudioStreamState,
 }
 
 impl Default for BtSnapshot {
@@ -59,9 +61,12 @@ impl Default for BtSnapshot {
             language: Language::English,
             devices: Vec::new(),
             auto_reconnect_enabled: true,
+            global_hotkeys_enabled: true,
             any_connected: false,
             connected_names: Vec::new(),
             bt_unavailable: false,
+            media: MediaMetadata::default(),
+            audio: AudioStreamState::default(),
         }
     }
 }
@@ -76,6 +81,11 @@ pub enum BtCommand {
     ResetActiveAudio,
     ToggleDeviceAuto(String),
     SetGlobalAutoReconnect(bool),
+    SetGlobalHotkeys(bool),
+    MediaControl(MediaAction),
+    SetStreamVolume(f32),
+    AdjustStreamVolume(f32),
+    ToggleStreamMute,
     InternalStateChanged(String),
     InternalBtLinkChanged(String),
     HardRebuildSilentSession(String),
@@ -86,7 +96,6 @@ pub enum BtCommand {
 struct ManagedConnection {
     conn: AudioPlaybackConnection,
     token: EventRegistrationToken,
-    /// Đã gọi OpenAsync() thành công trên chính instance này chưa
     explicitly_opened: bool,
     consecutive_failures: u32,
 }
@@ -98,9 +107,6 @@ impl Drop for ManagedConnection {
     }
 }
 
-/// Theo dõi trực tiếp liên kết phần cứng Bluetooth ACL (`BluetoothDevice.ConnectionStatus`)
-/// để phát hiện điện thoại tắt Bluetooth hoặc đi ra khỏi vùng phủ sóng TỨC THÌ (< 0.3s),
-/// khắc phục hoàn toàn việc `AudioPlaybackConnection.State()` bị treo ở trạng thái Opened suốt 30 giây.
 struct BtLinkMonitor {
     dev: BluetoothDevice,
     token: EventRegistrationToken,
@@ -136,6 +142,12 @@ impl BtController {
         let snapshot = Arc::new(Mutex::new(BtSnapshot {
             language: initial_cfg.language,
             auto_reconnect_enabled: initial_cfg.auto_reconnect,
+            global_hotkeys_enabled: initial_cfg.global_hotkeys,
+            audio: AudioStreamState {
+                volume: initial_cfg.stream_volume,
+                user_muted: false,
+                has_active_session: false,
+            },
             ..BtSnapshot::default()
         }));
 
@@ -156,7 +168,6 @@ impl BtController {
         }
     }
 
-    /// Đóng sạch toàn bộ kết nối A2DP và chờ luồng worker hoàn tất giải phóng trước khi thoát tiến trình
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(BtCommand::Shutdown);
         if let Some(jh) = self.join_handle.take() {
@@ -165,8 +176,6 @@ impl BtController {
     }
 }
 
-/// Trích xuất chuỗi 12 ký tự hex của địa chỉ MAC Bluetooth từ đường dẫn A2DP KS Interface của Windows.
-/// Ví dụ: `\\?\BTHENUM#...#8&2c50ba28&2&E441D46BF250_C00000000#{...}\SNK` -> `Some("E441D46BF250")`
 pub fn extract_bt_mac_hex(a2dp_device_id: &str) -> Option<String> {
     for part in a2dp_device_id.split(&['#', '&'][..]) {
         let candidate = part.split('_').next().unwrap_or("");
@@ -194,7 +203,6 @@ fn create_bt_link_monitor(
         None
     }
     .or_else(|| {
-        // Dự phòng: tìm theo tên trong danh sách BluetoothDevice nếu định dạng ID khác thường
         let sel = BluetoothDevice::GetDeviceSelector().ok()?;
         let coll = DeviceInformation::FindAllAsyncAqsFilter(&sel)
             .ok()?
@@ -268,7 +276,6 @@ fn wait_close_barrier(device_id: &str, last_closed_at: &HashMap<String, Instant>
     }
 }
 
-/// Tạo mới `AudioPlaybackConnection` và gọi `StartAsync().get()` ĐÚNG MỘT LẦN DUY NHẤT.
 fn create_started_connection(
     device_id: &str,
     tx_events: &Sender<BtCommand>,
@@ -315,7 +322,6 @@ fn try_open_async(mc: &mut ManagedConnection) -> Result<AudioPlaybackConnectionO
     Ok(status)
 }
 
-/// Kiểm tra một thiết bị có thực sự đang kết nối cả A2DP lẫn Bluetooth ACL phần cứng hay không.
 fn is_truly_connected(
     id: &str,
     connections: &HashMap<String, ManagedConnection>,
@@ -329,7 +335,6 @@ fn is_truly_connected(
     if !a2dp_open {
         return false;
     }
-    // Nếu BluetoothDevice ACL báo đã Disconnected thì A2DP State đang bị treo cũ -> coi là đã ngắt!
     if let Some(mon) = bt_monitors.get(id) {
         if mon.is_acl_disconnected() {
             return false;
@@ -338,16 +343,24 @@ fn is_truly_connected(
     true
 }
 
-/// Thực hiện kết nối A2DP đơn pha sạch sẽ (có retry ngắn nếu gặp lỗi chuyển tiếp tạm thời).
-/// Việc khôi phục luồng WASAPI/KS nếu bị câm tiếng được đảm nhận hoàn toàn bởi `AudioWatchdogHandle`
-/// mà không bao giờ phải đóng/mở giật cục kết nối Bluetooth trên điện thoại.
+fn collect_connected_pairs(
+    paired: &[(String, String)],
+    connections: &HashMap<String, ManagedConnection>,
+    bt_monitors: &HashMap<String, BtLinkMonitor>,
+) -> Vec<(String, String)> {
+    paired
+        .iter()
+        .filter(|(id, _)| is_truly_connected(id, connections, bt_monitors))
+        .cloned()
+        .collect()
+}
+
 fn open_clean_connection(
     id: &str,
     connections: &mut HashMap<String, ManagedConnection>,
     last_closed_at: &mut HashMap<String, Instant>,
     tx_events: &Sender<BtCommand>,
 ) -> bool {
-    // Nếu đang có sẵn một passive listener chưa mở, dùng luôn hoặc tạo mới sau CloseBarrierCooldown
     if let Some(existing) = connections.get_mut(id) {
         if let Ok(st) = try_open_async(existing) {
             if st == AudioPlaybackConnectionOpenResultStatus::Success
@@ -358,7 +371,6 @@ fn open_clean_connection(
                 return true;
             }
         }
-        // Nếu instance cũ bị lỗi trạng thái, đóng sạch và chờ đủ CloseBarrierCooldown rồi tạo mới
         connections.remove(id);
         last_closed_at.insert(id.to_string(), Instant::now());
     }
@@ -408,8 +420,9 @@ fn run_bt_worker(
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
 
-    let mut watchdog = AudioWatchdogHandle::spawn(tx_self.clone());
     let mut config = AppConfig::load();
+    let mut watchdog = AudioWatchdogHandle::spawn(tx_self.clone(), config.stream_volume);
+    let mut avrcp = AvrcpMediaController::new();
     let mut hwnd_raw: isize = 0;
 
     let mut paired: Vec<(String, String)> = Vec::new();
@@ -420,6 +433,8 @@ fn run_bt_worker(
 
     let mut connecting_id: Option<String> = None;
     let mut paused_by_user: HashSet<String> = HashSet::new();
+    let mut cached_media: MediaMetadata;
+    let mut last_volume_save: Option<Instant> = None;
 
     let mut last_disconnect_or_boot = Instant::now();
     let mut last_auto_attempt = Instant::now()
@@ -488,7 +503,6 @@ fn run_bt_worker(
                 connections.retain(|id, _| valid_ids.contains(id));
                 bt_monitors.retain(|id, _| valid_ids.contains(id));
 
-                // Đảm bảo mọi thiết bị ghép đôi đều có BtLinkMonitor để nhận biết ngắt/nối ACL tức thì
                 for (id, name) in &list {
                     if !bt_monitors.contains_key(id) {
                         if let Some(mon) = create_bt_link_monitor(id, name, &tx_self) {
@@ -509,9 +523,6 @@ fn run_bt_worker(
                             && !connections.contains_key(id)
                         {
                             if let Some(mut mc) = create_started_connection(id, &tx_self) {
-                                // QUAN TRỌNG (Khắc phục lỗi đóng app rồi mở lại bị báo Connected sẵn nhưng câm tiếng):
-                                // Nếu ngay khi tạo xong StartAsync() mà Windows báo thiết bị đang Opened sẵn ở tầng driver
-                                // (hoặc ACL đang Connected), bắt buộc gọi luôn OpenAsync() để gắn phiên Audiosrv vào tiến trình mới!
                                 let already_open = mc.conn.State().ok()
                                     == Some(AudioPlaybackConnectionState::Opened)
                                     || bt_monitors
@@ -540,6 +551,7 @@ fn run_bt_worker(
                             connections: &HashMap<String, ManagedConnection>,
                             bt_monitors: &HashMap<String, BtLinkMonitor>,
                             watchdog: &AudioWatchdogHandle,
+                            media: &MediaMetadata,
                             config: &AppConfig,
                             connecting_id: &Option<String>,
                             paused_by_user: &HashSet<String>,
@@ -574,18 +586,24 @@ fn run_bt_worker(
             });
         }
 
-        // Đồng bộ danh sách thiết bị đang kết nối sang AudioWatchdog để theo dõi & cứu kẹt tiếng tự động
         watchdog.reconcile(connected_ids);
-
+        let audio_state = watchdog.current_state();
         let any_connected = !connected_names.is_empty();
 
         if let Ok(mut snap) = snapshot.lock() {
             snap.language = config.language;
             snap.devices = items;
             snap.auto_reconnect_enabled = config.auto_reconnect;
+            snap.global_hotkeys_enabled = config.global_hotkeys;
             snap.any_connected = any_connected;
             snap.connected_names = connected_names;
             snap.bt_unavailable = bt_unavailable;
+            snap.media = if any_connected {
+                media.clone()
+            } else {
+                MediaMetadata::default()
+            };
+            snap.audio = audio_state;
         }
         notify_ui(hwnd_raw);
     };
@@ -599,12 +617,15 @@ fn run_bt_worker(
         &mut config,
         &paused_by_user,
     );
+    let init_conn = collect_connected_pairs(&paired, &connections, &bt_monitors);
+    cached_media = avrcp.query_metadata(&init_conn);
     publish_snapshot(
         &paired,
         bt_unavailable,
         &connections,
         &bt_monitors,
         &watchdog,
+        &cached_media,
         &config,
         &connecting_id,
         &paused_by_user,
@@ -615,12 +636,12 @@ fn run_bt_worker(
         match rx.recv_timeout(Duration::from_millis(1000)) {
             Ok(cmd) => match cmd {
                 BtCommand::Shutdown => {
-                    // 1. Tắt watchdog trước và khôi phục mọi trạng thái Mute (nếu có)
+                    if last_volume_save.is_some() {
+                        config.save();
+                    }
                     watchdog.shutdown();
-                    // 2. Đóng tường minh toàn bộ phiên AudioPlaybackConnection & BluetoothDevice trước khi thoát app
                     connections.clear();
                     bt_monitors.clear();
-                    // Chờ ngắn 150ms để lệnh RPC Close() gửi hoàn tất sang Audiosrv
                     thread::sleep(Duration::from_millis(150));
                     break;
                 }
@@ -640,12 +661,108 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
+                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
                             hwnd_raw,
                         );
                     }
+                }
+
+                BtCommand::SetGlobalHotkeys(enable) => {
+                    if config.global_hotkeys != enable {
+                        config.global_hotkeys = enable;
+                        config.save();
+                        publish_snapshot(
+                            &paired,
+                            bt_unavailable,
+                            &connections,
+                            &bt_monitors,
+                            &watchdog,
+                            &cached_media,
+                            &config,
+                            &connecting_id,
+                            &paused_by_user,
+                            hwnd_raw,
+                        );
+                    }
+                }
+
+                BtCommand::MediaControl(action) => {
+                    let conn_pairs = collect_connected_pairs(&paired, &connections, &bt_monitors);
+                    if !conn_pairs.is_empty() {
+                        let _ = avrcp.execute_action(&conn_pairs, action);
+                        thread::sleep(Duration::from_millis(120));
+                        cached_media = avrcp.query_metadata(&conn_pairs);
+                        publish_snapshot(
+                            &paired,
+                            bt_unavailable,
+                            &connections,
+                            &bt_monitors,
+                            &watchdog,
+                            &cached_media,
+                            &config,
+                            &connecting_id,
+                            &paused_by_user,
+                            hwnd_raw,
+                        );
+                    }
+                }
+
+                BtCommand::SetStreamVolume(vol) => {
+                    let clamped = vol.clamp(0.0, 1.0);
+                    config.stream_volume = clamped;
+                    watchdog.set_volume(clamped);
+                    last_volume_save = Some(Instant::now());
+                    publish_snapshot(
+                        &paired,
+                        bt_unavailable,
+                        &connections,
+                        &bt_monitors,
+                        &watchdog,
+                        &cached_media,
+                        &config,
+                        &connecting_id,
+                        &paused_by_user,
+                        hwnd_raw,
+                    );
+                }
+
+                BtCommand::AdjustStreamVolume(delta) => {
+                    let next = (config.stream_volume + delta).clamp(0.0, 1.0);
+                    config.stream_volume = next;
+                    watchdog.set_volume(next);
+                    last_volume_save = Some(Instant::now());
+                    publish_snapshot(
+                        &paired,
+                        bt_unavailable,
+                        &connections,
+                        &bt_monitors,
+                        &watchdog,
+                        &cached_media,
+                        &config,
+                        &connecting_id,
+                        &paused_by_user,
+                        hwnd_raw,
+                    );
+                }
+
+                BtCommand::ToggleStreamMute => {
+                    let cur = watchdog.current_state().user_muted;
+                    watchdog.set_mute(!cur);
+                    publish_snapshot(
+                        &paired,
+                        bt_unavailable,
+                        &connections,
+                        &bt_monitors,
+                        &watchdog,
+                        &cached_media,
+                        &config,
+                        &connecting_id,
+                        &paused_by_user,
+                        hwnd_raw,
+                    );
                 }
 
                 BtCommand::WakeFromSuspend => {
@@ -673,6 +790,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -696,6 +814,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -713,6 +832,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -729,6 +849,9 @@ fn run_bt_worker(
                     connecting_id = None;
                     if ok {
                         config.remember_device(&id);
+                        let conn_pairs =
+                            collect_connected_pairs(&paired, &connections, &bt_monitors);
+                        cached_media = avrcp.query_metadata(&conn_pairs);
                     } else {
                         last_disconnect_or_boot = Instant::now();
                         last_auto_attempt = Instant::now();
@@ -740,6 +863,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -752,12 +876,14 @@ fn run_bt_worker(
                     if connections.remove(&id).is_some() {
                         last_closed_at.insert(id, Instant::now());
                     }
+                    cached_media = MediaMetadata::default();
                     publish_snapshot(
                         &paired,
                         bt_unavailable,
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -766,13 +892,10 @@ fn run_bt_worker(
                 }
 
                 BtCommand::ResetActiveAudio => {
-                    // Đánh thức ngay lập tức KS capture pin qua Watchdog mà không cần ngắt kết nối Bluetooth
                     watchdog.manual_kick();
                 }
 
                 BtCommand::HardRebuildSilentSession(id) => {
-                    // Tầng cứu hộ cuối khi driver BthA2dp.sys kẹt cứng sau 3 lần kick KS capture pin:
-                    // đóng sạch hoàn toàn phiên A2DP, đợi đủ 1500ms CloseBarrierCooldown rồi mở lại phiên mới
                     if connections.contains_key(&id) && !paused_by_user.contains(&id) {
                         connecting_id = Some(id.clone());
                         connections.remove(&id);
@@ -783,6 +906,7 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
+                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
@@ -802,6 +926,7 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
+                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
@@ -839,6 +964,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -871,6 +997,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -889,8 +1016,6 @@ fn run_bt_worker(
                         .unwrap_or(false);
 
                     if acl_disconnected {
-                        // Điện thoại vừa tắt Bluetooth hoặc đi ra khỏi vùng phủ sóng!
-                        // Đóng ngay lập tức AudioPlaybackConnection cũ thay vì chờ 30s timeout của Audiosrv!
                         if connections.remove(&id).is_some() {
                             last_closed_at.insert(id.clone(), Instant::now());
                         }
@@ -898,18 +1023,15 @@ fn run_bt_worker(
                         last_auto_attempt = Instant::now()
                             .checked_sub(Duration::from_secs(3))
                             .unwrap_or_else(Instant::now);
-                    } else if acl_connected {
-                        // Điện thoại vừa quay lại vùng phủ sóng và nối lại ACL!
-                        // Đánh thức chu kỳ auto-reconnect ngay lập tức!
-                        if config.auto_reconnect
-                            && config.remembered_devices.contains(&id)
-                            && !paused_by_user.contains(&id)
-                        {
-                            last_disconnect_or_boot = Instant::now();
-                            last_auto_attempt = Instant::now()
-                                .checked_sub(Duration::from_secs(60))
-                                .unwrap_or_else(Instant::now);
-                        }
+                    } else if acl_connected
+                        && config.auto_reconnect
+                        && config.remembered_devices.contains(&id)
+                        && !paused_by_user.contains(&id)
+                    {
+                        last_disconnect_or_boot = Instant::now();
+                        last_auto_attempt = Instant::now()
+                            .checked_sub(Duration::from_secs(60))
+                            .unwrap_or_else(Instant::now);
                     }
 
                     publish_snapshot(
@@ -918,6 +1040,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -931,8 +1054,6 @@ fn run_bt_worker(
                     if is_now_open {
                         paused_by_user.remove(&id);
                         config.remember_device(&id);
-                        // Nếu điện thoại chủ động kết nối thụ động từ menu điện thoại (explicitly_opened == false),
-                        // gọi thêm OpenAsync() để đảm bảo Audiosrv kích hoạt trọn vẹn đường dẫn render!
                         if let Some(mc) = connections.get_mut(&id) {
                             if !mc.explicitly_opened {
                                 let _ = try_open_async(mc);
@@ -954,6 +1075,7 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
+                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -970,8 +1092,15 @@ fn run_bt_worker(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        // Kiểm tra định kỳ mỗi giây: Nếu có kết nối nào mà AudioPlaybackConnection vẫn tưởng Opened
-        // nhưng BluetoothDevice ACL phần cứng đã Disconnected -> dọn sạch ngay lập tức!
+        // Lưu debounced stream_volume xuống đĩa sau khi người dùng kéo thanh trượt xong 1s
+        if let Some(ts) = last_volume_save {
+            if ts.elapsed() >= Duration::from_millis(900) {
+                config.save();
+                last_volume_save = None;
+            }
+        }
+
+        // Dọn các kết nối A2DP bị treo khi ACL phần cứng đã đứt
         let stale_ids: Vec<String> = connections
             .iter()
             .filter_map(|(id, mc)| {
@@ -1000,6 +1129,7 @@ fn run_bt_worker(
                 &connections,
                 &bt_monitors,
                 &watchdog,
+                &cached_media,
                 &config,
                 &connecting_id,
                 &paused_by_user,
@@ -1007,7 +1137,37 @@ fn run_bt_worker(
             );
         }
 
-        // --- VÒNG LẶP TỰ ĐỘNG KẾT NỐI LẠI & GÀI PASSIVE LISTENER ---
+        // Cập nhật trực tiếp thông tin bài hát AVRCP & trạng thái Mute/Volume mỗi giây khi đang kết nối
+        let conn_pairs = collect_connected_pairs(&paired, &connections, &bt_monitors);
+        if !conn_pairs.is_empty() {
+            let new_media = avrcp.query_metadata(&conn_pairs);
+            let new_audio = watchdog.current_state();
+            let state_changed = snapshot
+                .lock()
+                .map(|s| {
+                    s.media != new_media
+                        || s.audio.user_muted != new_audio.user_muted
+                        || (s.audio.volume - new_audio.volume).abs() > 0.005
+                        || s.audio.has_active_session != new_audio.has_active_session
+                })
+                .unwrap_or(false);
+            cached_media = new_media;
+            if state_changed {
+                publish_snapshot(
+                    &paired,
+                    bt_unavailable,
+                    &connections,
+                    &bt_monitors,
+                    &watchdog,
+                    &cached_media,
+                    &config,
+                    &connecting_id,
+                    &paused_by_user,
+                    hwnd_raw,
+                );
+            }
+        }
+
         if !config.auto_reconnect || paired.is_empty() {
             continue;
         }
@@ -1029,10 +1189,7 @@ fn run_bt_worker(
             }
         }
 
-        let any_already_open = paired
-            .iter()
-            .any(|(id, _)| is_truly_connected(id, &connections, &bt_monitors));
-        if any_already_open {
+        if !conn_pairs.is_empty() {
             continue;
         }
 
@@ -1107,12 +1264,15 @@ fn run_bt_worker(
 
             if opened_now {
                 config.remember_device(&id);
+                let now_conn = collect_connected_pairs(&paired, &connections, &bt_monitors);
+                cached_media = avrcp.query_metadata(&now_conn);
                 publish_snapshot(
                     &paired,
                     bt_unavailable,
                     &connections,
                     &bt_monitors,
                     &watchdog,
+                    &cached_media,
                     &config,
                     &connecting_id,
                     &paused_by_user,

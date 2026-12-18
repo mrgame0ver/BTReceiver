@@ -21,6 +21,10 @@ pub struct AppConfig {
     pub language: Language,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys: bool,
+    #[serde(default = "default_one")]
+    pub stream_volume: f32,
     #[serde(default)]
     pub remembered_devices: HashSet<String>,
     #[serde(default)]
@@ -31,11 +35,17 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: Language::English,
             auto_reconnect: true,
+            global_hotkeys: true,
+            stream_volume: 1.0,
             remembered_devices: HashSet::new(),
             last_connected_id: None,
         }
@@ -50,7 +60,6 @@ impl AppConfig {
             let _ = fs::create_dir_all(&dir);
             let cfg_file = dir.join("config.json");
 
-            // Tự động kế thừa danh sách điện thoại đã nhớ từ bản cũ nếu có
             if !cfg_file.exists() {
                 let legacy = base.join("BtAudioReceiverRust").join("config.json");
                 if legacy.exists() {
@@ -70,7 +79,8 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                cfg.stream_volume = cfg.stream_volume.clamp(0.0, 1.0);
                 return cfg;
             }
         }
@@ -149,8 +159,6 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-/// Nếu người dùng đã bật Start with Windows rồi di chuyển file `BTReceiver.exe` sang thư mục khác
-/// (rất phổ biến khi tải file portable từ GitHub về máy khác), tự cập nhật lại đường dẫn chuẩn.
 pub fn sync_autostart_path_if_enabled() {
     if is_autostart_enabled() {
         let _ = set_autostart_enabled(true);
@@ -175,7 +183,6 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
             return Err(format!("Registry open failed: {:?}", status));
         }
 
-        // Dọn khóa tên cũ nếu còn tồn tại
         let _ = RegDeleteValueW(hkey, LEGACY_REG_VALUE_NAME);
 
         let res = if enable {

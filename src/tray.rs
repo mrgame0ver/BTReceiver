@@ -22,6 +22,11 @@ pub const MENU_ID_REFRESH: usize = 2002;
 pub const MENU_ID_TOGGLE_AUTO: usize = 2003;
 pub const MENU_ID_TOGGLE_STARTUP: usize = 2004;
 pub const MENU_ID_RESET_AUDIO: usize = 2005;
+pub const MENU_ID_TOGGLE_HOTKEYS: usize = 2006;
+pub const MENU_ID_MEDIA_PLAY_PAUSE: usize = 2010;
+pub const MENU_ID_MEDIA_NEXT: usize = 2011;
+pub const MENU_ID_MEDIA_PREV: usize = 2012;
+pub const MENU_ID_TOGGLE_MUTE: usize = 2013;
 pub const MENU_ID_EXIT: usize = 2099;
 pub const MENU_ID_DEVICE_BASE: usize = 3000;
 pub const MENU_ID_LANG_BASE: usize = 4000;
@@ -53,7 +58,18 @@ impl TrayManager {
     pub fn sync_with_snapshot(&mut self, snap: &BtSnapshot) {
         let tr = snap.language.strings();
         let tip = if snap.any_connected {
-            format!("{}{}", tr.tooltip_connected_prefix, snap.connected_names.join(", "))
+            let pct = (snap.audio.volume * 100.0).round() as i32;
+            let vol_str = if snap.audio.user_muted {
+                tr.volume_muted.to_string()
+            } else {
+                format!("{}%", pct)
+            };
+            format!(
+                "{}{} ({})",
+                tr.tooltip_connected_prefix,
+                snap.connected_names.join(", "),
+                vol_str
+            )
         } else if snap.auto_reconnect_enabled {
             tr.tooltip_waiting.to_string()
         } else {
@@ -123,9 +139,12 @@ fn to_wide(s: &str) -> Vec<u16> {
     v
 }
 
-/// Menu chọn nhanh ngôn ngữ ngay trên thanh công cụ của cửa sổ chính.
-/// Không giữ bất kỳ borrow nào của `APP_STATE`.
-pub fn show_language_dropdown(hwnd: HWND, screen_x: i32, screen_y: i32, current: Language) -> Option<Language> {
+pub fn show_language_dropdown(
+    hwnd: HWND,
+    screen_x: i32,
+    screen_y: i32,
+    current: Language,
+) -> Option<Language> {
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return None;
@@ -161,7 +180,6 @@ pub fn show_language_dropdown(hwnd: HWND, screen_x: i32, screen_y: i32, current:
     }
 }
 
-/// Hiển thị menu chuột phải ở System Tray (hoàn toàn tách rời `RefCell` của `APP_STATE`).
 pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
@@ -217,6 +235,45 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
         }
 
         if snap.any_connected {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            let pp_lbl = to_wide(tr.tray_play_pause);
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_ID_MEDIA_PLAY_PAUSE,
+                PCWSTR(pp_lbl.as_ptr()),
+            );
+
+            let next_lbl = to_wide(tr.tray_next_track);
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_ID_MEDIA_NEXT,
+                PCWSTR(next_lbl.as_ptr()),
+            );
+
+            let prev_lbl = to_wide(tr.tray_prev_track);
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                MENU_ID_MEDIA_PREV,
+                PCWSTR(prev_lbl.as_ptr()),
+            );
+
+            let mute_flag = if snap.audio.user_muted {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let mute_lbl = to_wide(tr.tray_mute_stream);
+            let _ = AppendMenuW(
+                hmenu,
+                mute_flag,
+                MENU_ID_TOGGLE_MUTE,
+                PCWSTR(mute_lbl.as_ptr()),
+            );
+
             let reset_lbl = to_wide(tr.tray_reset_audio);
             let _ = AppendMenuW(
                 hmenu,
@@ -241,6 +298,19 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
             PCWSTR(auto_lbl.as_ptr()),
         );
 
+        let hk_flag = if snap.global_hotkeys_enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let hk_lbl = to_wide(tr.opt_global_hotkeys);
+        let _ = AppendMenuW(
+            hmenu,
+            hk_flag,
+            MENU_ID_TOGGLE_HOTKEYS,
+            PCWSTR(hk_lbl.as_ptr()),
+        );
+
         let startup_flag = if is_autostart_enabled() {
             MF_STRING | MF_CHECKED
         } else {
@@ -254,7 +324,6 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
             PCWSTR(startup_lbl.as_ptr()),
         );
 
-        // Submenu chọn ngôn ngữ trực tiếp từ System Tray
         if let Ok(hlang_menu) = CreatePopupMenu() {
             for (idx, lang) in Language::ALL.iter().enumerate() {
                 let lflag = if *lang == snap.language {
@@ -307,7 +376,6 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
         );
 
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        // DestroyMenu tự giải phóng luôn cả submenu ngôn ngữ đính kèm
         let _ = DestroyMenu(hmenu);
 
         cmd.0 as usize

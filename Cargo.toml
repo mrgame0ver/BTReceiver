@@ -1,6 +1,6 @@
 [package]
 name = "btreceiver"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["BTReceiver Contributors"]
@@ -29,6 +29,7 @@ features = [
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Media_Audio",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
