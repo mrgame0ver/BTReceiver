@@ -43,8 +43,7 @@ Nhấn nút đóng `[X]` hoặc thu nhỏ `[_]` để ẩn gọn ứng dụng xu
   - Tự dừng quét sóng ngầm ngay khi đang phát nhạc để âm thanh mượt tuyệt đối, đồng thời tôn trọng thao tác bấm **Ngắt (Disconnect)** thủ công của bạn trong phiên hiện tại.
 - **Nhận diện mất sóng tức thì (`< 0.3 giây`)**: Theo dõi trực tiếp liên kết phần cứng `BluetoothDevice.ConnectionStatusChanged` để cập nhật trạng thái ngay khoảnh khắc điện thoại tắt Bluetooth hoặc ra khỏi vùng phủ sóng.
 - **Tự động cứu kẹt âm thanh & Tự chuyển theo Tai nghe/Loa mới (`AudioStreamWatchdog`)**: Khắc phục triệt để lỗi kinh điển của Windows `Audiosrv` (*báo đã kết nối nhưng phát video không lên tiếng*), đồng thời tự động chuyển luồng nhạc điện thoại sang tai nghe hoặc loa mới ngay khi bạn cắm/rút thiết bị âm thanh trên PC.
-- **Điều khiển nhạc Bluetooth AVRCP & Phím tắt toàn cục**: Hiển thị tên bài hát/ca sĩ đang phát từ điện thoại, bấm **Qua bài / Tạm dừng** ngay trên cửa sổ, menu System Tray hoặc phím tắt toàn cục (`Ctrl+Alt+Space`, `Ctrl+Alt+Trái/Phải`, `Ctrl+Alt+Lên/Xuống`, `Ctrl+Alt+M`) khi đang làm việc ở ứng dụng khác.
-- **Thanh chỉnh âm lượng riêng cho điện thoại (`0–100%`)**: Kéo chuột hoặc lăn con lăn chuột để tăng/giảm/tắt tiếng điện thoại độc lập hoàn toàn với âm lượng game hay phần mềm trên máy tính.
+- **Thanh chỉnh âm lượng riêng cho điện thoại (`0–100%`)**: Kéo chuột hoặc lăn con lăn chuột để tăng/giảm/tắt tiếng điện thoại mượt tức thì (`0ms` độ trễ), độc lập hoàn toàn với âm lượng game hay phần mềm trên máy tính.
 - **Hỗ trợ 8 ngôn ngữ**: Mặc định **English**, chuyển đổi tức thì sang **Tiếng Việt, 日本語, 한국어, 简体中文, Español, Deutsch, Français**.
 
 <p align="center">

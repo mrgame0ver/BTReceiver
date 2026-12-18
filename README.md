@@ -44,8 +44,7 @@ Minimize or close `[X]` the window to keep **BTReceiver** running silently in th
   - Pauses background radio paging while audio is connected so playback never stutters, and respects manual **Disconnect** clicks for the current session.
 - **Sub-Second Disconnect Detection (`BtLinkMonitor`)**: Subscribes directly to `BluetoothDevice.ConnectionStatusChanged` at the hardware ACL layer to detect Bluetooth power-off or range loss in `< 0.3s`, avoiding the 30-second stale "Connected" delay common in standard `AudioPlaybackConnection` apps.
 - **Self-Healing `AudioStreamWatchdog`**: Automatically solves the notorious Windows `Audiosrv` / `BthA2dp.sys` *"connected, but no sound"* bug without requiring app restarts, and **automatically follows Windows Default Audio Output changes** when you plug/unplug headphones or switch speakers.
-- **Bluetooth AVRCP Media Controls & Global Hotkeys**: View track title/artist and control phone playback (**Play / Pause / Next / Previous**) from the compact UI, System Tray menu, or optional global hotkeys (`Ctrl+Alt+Space`, `Ctrl+Alt+Left/Right`, `Ctrl+Alt+Up/Down`, `Ctrl+Alt+M`).
-- **Independent Phone Volume Slider (`0–100%`)**: Adjust or mute your phone's audio stream independently of PC apps and games via drag slider or mouse wheel.
+- **Independent Phone Volume Slider (`0–100%`)**: Lock-free, zero-latency volume control (`ISimpleAudioVolume`) lets you adjust or mute your phone's audio stream independently of PC apps and games via drag slider or mouse wheel.
 - **8 Built-in Languages**: Defaults to **English**, with instant live switching for **English, Tiếng Việt, 日本語, 한국어, 简体中文, Español, Deutsch, and Français**.
 
 <p align="center">
@@ -109,9 +108,8 @@ BTReceiver/
 │   └── app.rc                  # Win32 VersionInfo & embedded resource script
 ├── docs/images/                # Architecture diagrams & UI screenshots
 ├── src/
-│   ├── main.rs                 # Win32 GDI compact window, media/volume bar & global hotkeys
+│   ├── main.rs                 # Win32 GDI compact window & independent phone volume bar
 │   ├── bluetooth.rs            # WinRT AudioPlaybackConnection, ACL monitor & auto-reconnect
-│   ├── media_control.rs        # WinRT GSMTC Bluetooth AVRCP track metadata & transport control
 │   ├── audio_watchdog.rs       # WASAPI/KS silence recovery, stream volume & output switcher
 │   ├── tray.rs                 # System Tray icon & localized context menus
 │   ├── icon.rs                 # Procedural runtime tray status icon renderer

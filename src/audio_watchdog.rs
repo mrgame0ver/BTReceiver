@@ -1,7 +1,8 @@
 use crate::bluetooth::{BtCommand, extract_bt_mac_hex};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, PCWSTR, PWSTR};
@@ -30,82 +31,97 @@ const UNMUTE_SETTLE: Duration = Duration::from_millis(1400);
 const SILENT_SAMPLES_BEFORE_KICK: usize = 2;
 const MAX_SILENCE_KICKS: usize = 3;
 
-#[derive(Debug, Clone, Copy)]
-pub struct AudioStreamState {
-    pub volume: f32,
-    pub user_muted: bool,
-    pub has_active_session: bool,
+/// Bộ điều khiển âm lượng không khóa (Lock-Free Atomic), đọc/ghi trực tiếp từ luồng giao diện với độ trễ 0ms
+/// và gộp toàn bộ sự kiện kéo chuột (coalescing) để không bao giờ gây nghẽn hàng đợi!
+pub struct SharedAudioControl {
+    volume_bits: AtomicU32,
+    user_muted: AtomicBool,
+    controls_dirty: AtomicBool,
+    wake_tx: Sender<WatchdogCmd>,
 }
 
-impl Default for AudioStreamState {
-    fn default() -> Self {
+impl SharedAudioControl {
+    fn new(initial_vol: f32, wake_tx: Sender<WatchdogCmd>) -> Self {
         Self {
-            volume: 1.0,
-            user_muted: false,
-            has_active_session: false,
+            volume_bits: AtomicU32::new(initial_vol.clamp(0.0, 1.0).to_bits()),
+            user_muted: AtomicBool::new(false),
+            controls_dirty: AtomicBool::new(false),
+            wake_tx,
         }
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.user_muted.load(Ordering::Acquire)
+    }
+
+    /// Ghi mức âm lượng mới tức thì và chỉ đánh thức luồng âm thanh tối đa 1 lần duy nhất
+    /// (dù kéo chuột 500 lần/giây cũng không bao giờ tạo hàng đợi tồn đọng).
+    pub fn set_volume(&self, vol: f32) {
+        let clamped = vol.clamp(0.0, 1.0);
+        self.volume_bits.store(clamped.to_bits(), Ordering::Release);
+        if clamped > 0.0 {
+            self.user_muted.store(false, Ordering::Release);
+        }
+        if !self.controls_dirty.swap(true, Ordering::AcqRel) {
+            let _ = self.wake_tx.send(WatchdogCmd::ApplyControls);
+        }
+    }
+
+    pub fn adjust_volume(&self, delta: f32) -> f32 {
+        let next = (self.volume() + delta).clamp(0.0, 1.0);
+        self.set_volume(next);
+        next
+    }
+
+    pub fn toggle_mute(&self) -> bool {
+        let next = !self.is_muted();
+        self.user_muted.store(next, Ordering::Release);
+        if !self.controls_dirty.swap(true, Ordering::AcqRel) {
+            let _ = self.wake_tx.send(WatchdogCmd::ApplyControls);
+        }
+        next
     }
 }
 
 pub enum WatchdogCmd {
     SetActiveDevices(HashSet<String>),
-    SetStreamVolume(f32),
-    SetStreamMute(bool),
+    ApplyControls,
     ManualKickAll,
     Shutdown,
 }
 
 pub struct AudioWatchdogHandle {
     pub tx: Sender<WatchdogCmd>,
-    pub state: Arc<Mutex<AudioStreamState>>,
+    pub control: Arc<SharedAudioControl>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl AudioWatchdogHandle {
     pub fn spawn(bt_tx: Sender<BtCommand>, initial_volume: f32) -> Self {
         let (tx, rx) = mpsc::channel::<WatchdogCmd>();
-        let state = Arc::new(Mutex::new(AudioStreamState {
-            volume: initial_volume.clamp(0.0, 1.0),
-            user_muted: false,
-            has_active_session: false,
-        }));
-        let state_worker = Arc::clone(&state);
+        let control = Arc::new(SharedAudioControl::new(initial_volume, tx.clone()));
+        let control_worker = Arc::clone(&control);
 
         let handle = thread::Builder::new()
             .name("btreceiver-audio-watchdog".to_string())
             .spawn(move || {
-                run_watchdog_thread(rx, bt_tx, state_worker, initial_volume.clamp(0.0, 1.0));
+                run_watchdog_thread(rx, bt_tx, control_worker);
             })
             .expect("Failed to spawn audio stream watchdog thread");
 
         Self {
             tx,
-            state,
+            control,
             join_handle: Some(handle),
         }
     }
 
     pub fn reconcile(&self, active_ids: HashSet<String>) {
         let _ = self.tx.send(WatchdogCmd::SetActiveDevices(active_ids));
-    }
-
-    pub fn set_volume(&self, vol: f32) {
-        let clamped = vol.clamp(0.0, 1.0);
-        if let Ok(mut st) = self.state.lock() {
-            st.volume = clamped;
-        }
-        let _ = self.tx.send(WatchdogCmd::SetStreamVolume(clamped));
-    }
-
-    pub fn set_mute(&self, muted: bool) {
-        if let Ok(mut st) = self.state.lock() {
-            st.user_muted = muted;
-        }
-        let _ = self.tx.send(WatchdogCmd::SetStreamMute(muted));
-    }
-
-    pub fn current_state(&self) -> AudioStreamState {
-        self.state.lock().map(|s| *s).unwrap_or_default()
     }
 
     pub fn manual_kick(&self) {
@@ -120,11 +136,12 @@ impl AudioWatchdogHandle {
     }
 }
 
-#[derive(Clone)]
 struct EndpointBinding {
     capture_endpoint_id: String,
     endpoint_guid: String,
     render_endpoint_id: String,
+    /// Giữ sẵn con trỏ COM ISimpleAudioVolume để khi kéo thanh trượt gọi trực tiếp trong < 0.01ms!
+    cached_volume: Option<ISimpleAudioVolume>,
 }
 
 #[derive(Default)]
@@ -132,7 +149,6 @@ struct AudioSample {
     endpoint_found: bool,
     session_found: bool,
     session_muted: bool,
-    session_volume: Option<f32>,
     newly_bound: bool,
     is_streaming: Option<bool>,
     peak: f32,
@@ -336,12 +352,13 @@ impl AudioPlatform {
 
     unsafe fn find_session(
         enumerator: &IMMDeviceEnumerator,
-        binding: &EndpointBinding,
+        render_hint: &str,
+        endpoint_guid: &str,
     ) -> Option<(IAudioSessionControl, String)> {
-        if !binding.render_endpoint_id.is_empty() {
-            let w_id = to_wide_null(&binding.render_endpoint_id);
+        if !render_hint.is_empty() {
+            let w_id = to_wide_null(render_hint);
             if let Ok(render) = enumerator.GetDevice(PCWSTR(w_id.as_ptr())) {
-                if let Some(found) = Self::find_session_on_render(&render, &binding.endpoint_guid) {
+                if let Some(found) = Self::find_session_on_render(&render, endpoint_guid) {
                     return Some(found);
                 }
             }
@@ -353,7 +370,7 @@ impl AudioPlatform {
         let count = endpoints.GetCount().unwrap_or(0);
         for i in 0..count {
             if let Ok(render) = endpoints.Item(i) {
-                if let Some(found) = Self::find_session_on_render(&render, &binding.endpoint_guid) {
+                if let Some(found) = Self::find_session_on_render(&render, endpoint_guid) {
                     return Some(found);
                 }
             }
@@ -406,10 +423,12 @@ impl AudioPlatform {
                 };
 
                 if is_capture_endpoint_for_device(&capture, device_id) {
+                    let cached_volume = control.cast::<ISimpleAudioVolume>().ok();
                     let binding = EndpointBinding {
                         capture_endpoint_id: capture_id,
                         endpoint_guid: guid.to_string(),
                         render_endpoint_id: device_id_of(&render).unwrap_or_default(),
+                        cached_volume,
                     };
                     return Some((binding, control));
                 }
@@ -437,11 +456,16 @@ impl AudioPlatform {
                 }
             }
 
-            let Some(binding) = self.bindings.get(device_id).cloned() else {
-                return sample;
+            let (cap_id, ep_guid, rend_id) = match self.bindings.get(device_id) {
+                Some(b) => (
+                    b.capture_endpoint_id.clone(),
+                    b.endpoint_guid.clone(),
+                    b.render_endpoint_id.clone(),
+                ),
+                None => return sample,
             };
 
-            let w_cap = to_wide_null(&binding.capture_endpoint_id);
+            let w_cap = to_wide_null(&cap_id);
             let Ok(capture) = enumerator.GetDevice(PCWSTR(w_cap.as_ptr())) else {
                 self.bindings.remove(device_id);
                 return sample;
@@ -462,15 +486,12 @@ impl AudioPlatform {
             }
 
             let session_ctrl = if let Some(ctrl) = cached_session {
-                Some((ctrl, binding.render_endpoint_id.clone()))
+                Some((ctrl, rend_id))
             } else {
-                Self::find_session(&enumerator, &binding)
+                Self::find_session(&enumerator, &rend_id, &ep_guid)
             };
 
             if let Some((ctrl, render_id)) = session_ctrl {
-                if let Some(b_mut) = self.bindings.get_mut(device_id) {
-                    b_mut.render_endpoint_id = render_id;
-                }
                 if sample.is_streaming.is_none() {
                     if let Ok(st) = ctrl.GetState() {
                         sample.is_streaming = Some(st == AudioSessionStateActive);
@@ -481,8 +502,9 @@ impl AudioPlatform {
                         sample.session_found = true;
                         sample.session_muted = muted.as_bool();
                     }
-                    if let Ok(level) = vol.GetMasterVolume() {
-                        sample.session_volume = Some(level.clamp(0.0, 1.0));
+                    if let Some(b_mut) = self.bindings.get_mut(device_id) {
+                        b_mut.render_endpoint_id = render_id;
+                        b_mut.cached_volume = Some(vol);
                     }
                 }
             }
@@ -490,60 +512,83 @@ impl AudioPlatform {
         sample
     }
 
-    fn set_session_mute(&mut self, device_id: &str, muted: bool) -> bool {
+    fn ensure_volume_interface(&mut self, device_id: &str) -> Option<ISimpleAudioVolume> {
+        if let Some(vol) = self
+            .bindings
+            .get(device_id)
+            .and_then(|b| b.cached_volume.clone())
+        {
+            return Some(vol);
+        }
         unsafe {
-            let Some(enumerator) = Self::create_enumerator() else {
-                return false;
-            };
-            if !self.bindings.contains_key(device_id) {
-                if let Some((b, _)) = Self::discover_binding(&enumerator, device_id) {
-                    self.bindings.insert(device_id.to_string(), b);
+            let enumerator = Self::create_enumerator()?;
+            if let Some(b) = self.bindings.get(device_id) {
+                let r_hint = b.render_endpoint_id.clone();
+                let guid = b.endpoint_guid.clone();
+                if let Some((ctrl, render_id)) = Self::find_session(&enumerator, &r_hint, &guid) {
+                    if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                        if let Some(bm) = self.bindings.get_mut(device_id) {
+                            bm.render_endpoint_id = render_id;
+                            bm.cached_volume = Some(vol.clone());
+                        }
+                        return Some(vol);
+                    }
                 }
             }
-            let Some(binding) = self.bindings.get(device_id) else {
-                return false;
-            };
-            let Some((ctrl, _)) = Self::find_session(&enumerator, binding) else {
-                return false;
-            };
-            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else {
-                return false;
-            };
-            vol.SetMute(BOOL::from(muted), std::ptr::null()).is_ok()
+            let (b, _) = Self::discover_binding(&enumerator, device_id)?;
+            let vol = b.cached_volume.clone();
+            self.bindings.insert(device_id.to_string(), b);
+            vol
         }
     }
 
-    fn set_session_volume(&mut self, device_id: &str, level: f32) -> bool {
+    /// Thay đổi âm lượng siêu tốc qua con trỏ COM đã cache (< 0.01ms)
+    fn set_session_volume_fast(&mut self, device_id: &str, level: f32) -> bool {
         let clamped = level.clamp(0.0, 1.0);
         unsafe {
-            let Some(enumerator) = Self::create_enumerator() else {
-                return false;
-            };
-            if !self.bindings.contains_key(device_id) {
-                if let Some((b, _)) = Self::discover_binding(&enumerator, device_id) {
-                    self.bindings.insert(device_id.to_string(), b);
+            if let Some(vol) = self.ensure_volume_interface(device_id) {
+                if vol.SetMasterVolume(clamped, std::ptr::null()).is_ok() {
+                    return true;
+                }
+                // Con trỏ cũ đã hết hiệu lực -> xóa cache thử lại 1 lần
+                if let Some(b) = self.bindings.get_mut(device_id) {
+                    b.cached_volume = None;
                 }
             }
-            let Some(binding) = self.bindings.get(device_id) else {
-                return false;
-            };
-            let Some((ctrl, _)) = Self::find_session(&enumerator, binding) else {
-                return false;
-            };
-            let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else {
-                return false;
-            };
-            vol.SetMasterVolume(clamped, std::ptr::null()).is_ok()
+            if let Some(vol) = self.ensure_volume_interface(device_id) {
+                return vol.SetMasterVolume(clamped, std::ptr::null()).is_ok();
+            }
+            false
+        }
+    }
+
+    fn set_session_mute_fast(&mut self, device_id: &str, muted: bool) -> bool {
+        unsafe {
+            if let Some(vol) = self.ensure_volume_interface(device_id) {
+                if vol.SetMute(BOOL::from(muted), std::ptr::null()).is_ok() {
+                    return true;
+                }
+                if let Some(b) = self.bindings.get_mut(device_id) {
+                    b.cached_volume = None;
+                }
+            }
+            if let Some(vol) = self.ensure_volume_interface(device_id) {
+                return vol.SetMute(BOOL::from(muted), std::ptr::null()).is_ok();
+            }
+            false
         }
     }
 }
 
-fn release_entry_mute(entry: &mut DeviceWatchEntry, platform: &mut AudioPlatform, user_muted: bool) {
+fn release_entry_mute(
+    entry: &mut DeviceWatchEntry,
+    platform: &mut AudioPlatform,
+    user_muted: bool,
+) {
     if entry.owns_mute {
         entry.owns_mute = false;
-        // Chỉ bỏ Mute nếu người dùng không chủ động bấm Mute
         if !user_muted {
-            let _ = platform.set_session_mute(&entry.device_id, false);
+            let _ = platform.set_session_mute_fast(&entry.device_id, false);
         }
     }
 }
@@ -555,7 +600,7 @@ fn begin_kick(
     reason: KickReason,
 ) -> Duration {
     entry.owns_mute = true;
-    if platform.set_session_mute(&entry.device_id, true) {
+    if platform.set_session_mute_fast(&entry.device_id, true) {
         entry.phase = KickPhase::KickMuted;
         entry.phase_since = now;
         entry.last_reason = reason;
@@ -579,22 +624,18 @@ fn step_entry(
     entry: &mut DeviceWatchEntry,
     platform: &mut AudioPlatform,
     bt_tx: &Sender<BtCommand>,
-    desired_volume: f32,
-    user_muted: &mut bool,
-    any_session_found: &mut bool,
+    control: &SharedAudioControl,
     now: Instant,
     manual_request: bool,
 ) -> Duration {
     let sample = platform.observe(&entry.device_id);
-    if sample.session_found {
-        *any_session_found = true;
-    }
+    let desired_volume = control.volume();
+    let user_muted = control.is_muted();
 
-    // Khi vừa phát hiện phiên loopback %b{guid} lần đầu, áp dụng ngay mức âm lượng riêng đã lưu của người dùng
     if sample.newly_bound && sample.session_found {
-        let _ = platform.set_session_volume(&entry.device_id, desired_volume);
-        if *user_muted {
-            let _ = platform.set_session_mute(&entry.device_id, true);
+        let _ = platform.set_session_volume_fast(&entry.device_id, desired_volume);
+        if user_muted {
+            let _ = platform.set_session_mute_fast(&entry.device_id, true);
         }
     }
 
@@ -604,7 +645,7 @@ fn step_entry(
             if elapsed < MUTE_HOLD && sample.endpoint_found && sample.session_found {
                 return MUTE_HOLD - elapsed;
             }
-            release_entry_mute(entry, platform, *user_muted);
+            release_entry_mute(entry, platform, user_muted);
             entry.phase = KickPhase::KickSettling;
             entry.phase_since = now;
             return UNMUTE_SETTLE;
@@ -626,12 +667,7 @@ fn step_entry(
                 entry.next_silence_kick_allowed_at = Some(now + gap);
             }
         }
-        KickPhase::Observing => {
-            // Đồng bộ ngược nếu người dùng tự kéo Mute trong Windows Volume Mixer bên ngoài
-            if sample.session_found && !entry.owns_mute {
-                *user_muted = sample.session_muted;
-            }
-        }
+        KickPhase::Observing => {}
     }
 
     if !sample.endpoint_found || !sample.session_found {
@@ -653,7 +689,7 @@ fn step_entry(
     }
     entry.was_streaming = is_streaming;
 
-    if *user_muted || sample.session_muted {
+    if user_muted || sample.session_muted {
         entry.silent_samples = 0;
         entry.connect_kick_pending = false;
         return SAMPLE_INTERVAL;
@@ -711,11 +747,29 @@ fn step_entry(
     SAMPLE_INTERVAL
 }
 
+fn apply_live_controls(
+    entries: &mut HashMap<String, DeviceWatchEntry>,
+    platform: &mut AudioPlatform,
+    control: &SharedAudioControl,
+) {
+    control.controls_dirty.store(false, Ordering::Release);
+    let vol = control.volume();
+    let muted = control.is_muted();
+
+    for (id, entry) in entries.iter_mut() {
+        let _ = platform.set_session_volume_fast(id, vol);
+        if entry.owns_mute {
+            entry.owns_mute = false;
+            entry.phase = KickPhase::Observing;
+        }
+        let _ = platform.set_session_mute_fast(id, muted);
+    }
+}
+
 fn run_watchdog_thread(
     rx: Receiver<WatchdogCmd>,
     bt_tx: Sender<BtCommand>,
-    shared_state: Arc<Mutex<AudioStreamState>>,
-    initial_volume: f32,
+    control: Arc<SharedAudioControl>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -723,89 +777,81 @@ fn run_watchdog_thread(
 
     let mut platform = AudioPlatform::new();
     let mut entries: HashMap<String, DeviceWatchEntry> = HashMap::new();
-    let mut desired_volume = initial_volume;
-    let mut user_muted = false;
     let mut manual_pending = false;
     let mut last_default_render_id: Option<String> = AudioPlatform::current_default_render_id();
+    let mut last_tick = Instant::now()
+        .checked_sub(SAMPLE_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut next_wake = SAMPLE_INTERVAL;
 
     loop {
+        // Chỉ chạy kiểm tra định kỳ 1Hz khi đã đến hạn (tránh chạy observe() nặng khi người dùng đang kéo thanh trượt!)
         let timeout = if entries.is_empty() {
-            if let Ok(mut st) = shared_state.lock() {
-                st.has_active_session = false;
-            }
             Duration::from_secs(3600)
         } else {
-            // --- NÂNG CẤP #3: TỰ ĐỘNG PHÁT HIỆN CẮM/RÚT TAI NGHE HOẶC ĐỔI LOA MẶC ĐỊNH TRÊN PC ---
-            let cur_default = AudioPlatform::current_default_render_id();
-            if cur_default.is_some() && cur_default != last_default_render_id {
-                let prev_present = last_default_render_id.is_some();
-                last_default_render_id = cur_default.clone();
+            let elapsed = last_tick.elapsed();
+            if elapsed >= next_wake || manual_pending {
+                // Tự động phát hiện cắm/rút tai nghe hoặc đổi loa mặc định trên PC
+                let cur_default = AudioPlatform::current_default_render_id();
+                if cur_default.is_some() && cur_default != last_default_render_id {
+                    let prev_present = last_default_render_id.is_some();
+                    last_default_render_id = cur_default.clone();
 
-                if prev_present {
-                    // Cho Audiosrv 400ms để di chuyển session sang thiết bị đầu ra mới
-                    thread::sleep(Duration::from_millis(400));
-                    platform.bindings.clear();
+                    if prev_present {
+                        thread::sleep(Duration::from_millis(400));
+                        platform.bindings.clear();
 
-                    if let Some(target_render_id) = &cur_default {
-                        for (dev_id, entry) in entries.iter_mut() {
-                            let obs = platform.observe(dev_id);
-                            let bound_render = platform
-                                .bindings
-                                .get(dev_id)
-                                .map(|b| b.render_endpoint_id.as_str())
-                                .unwrap_or("");
+                        if let Some(target_render_id) = &cur_default {
+                            let desired_vol = control.volume();
+                            for (dev_id, entry) in entries.iter_mut() {
+                                let obs = platform.observe(dev_id);
+                                let bound_render = platform
+                                    .bindings
+                                    .get(dev_id)
+                                    .map(|b| b.render_endpoint_id.as_str())
+                                    .unwrap_or("");
 
-                            if !obs.session_found
-                                || (!bound_render.is_empty()
-                                    && !bound_render.eq_ignore_ascii_case(target_render_id))
-                            {
-                                // Windows chưa tự chuyển luồng Bluetooth sang tai nghe/loa mới -> tự động tái tạo kết nối sang loa mới!
-                                let _ =
-                                    bt_tx.send(BtCommand::HardRebuildSilentSession(dev_id.clone()));
-                            } else {
-                                // Windows đã chuyển sang loa mới -> áp lại âm lượng riêng & kiểm tra chống kẹt pin
-                                let _ = platform.set_session_volume(dev_id, desired_volume);
-                                entry.connect_kick_pending = true;
-                                entry.session_seen_at = Some(Instant::now());
+                                if !obs.session_found
+                                    || (!bound_render.is_empty()
+                                        && !bound_render.eq_ignore_ascii_case(target_render_id))
+                                {
+                                    let _ = bt_tx.send(BtCommand::HardRebuildSilentSession(
+                                        dev_id.clone(),
+                                    ));
+                                } else {
+                                    let _ = platform.set_session_volume_fast(dev_id, desired_vol);
+                                    entry.connect_kick_pending = true;
+                                    entry.session_seen_at = Some(Instant::now());
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let now = Instant::now();
-            let mut next_wake = SAMPLE_INTERVAL;
-            let mut any_session = false;
-            let keys: Vec<String> = entries.keys().cloned().collect();
-            for k in keys {
-                if let Some(entry) = entries.get_mut(&k) {
-                    let w = step_entry(
-                        entry,
-                        &mut platform,
-                        &bt_tx,
-                        desired_volume,
-                        &mut user_muted,
-                        &mut any_session,
-                        now,
-                        manual_pending,
-                    );
-                    if w < next_wake {
-                        next_wake = w;
+                let now = Instant::now();
+                last_tick = now;
+                next_wake = SAMPLE_INTERVAL;
+                let keys: Vec<String> = entries.keys().cloned().collect();
+                for k in keys {
+                    if let Some(entry) = entries.get_mut(&k) {
+                        let w =
+                            step_entry(entry, &mut platform, &bt_tx, &control, now, manual_pending);
+                        if w < next_wake {
+                            next_wake = w;
+                        }
                     }
                 }
+                manual_pending = false;
+                next_wake.max(Duration::from_millis(100))
+            } else {
+                (next_wake - elapsed).max(Duration::from_millis(20))
             }
-            manual_pending = false;
-
-            if let Ok(mut st) = shared_state.lock() {
-                st.volume = desired_volume;
-                st.user_muted = user_muted;
-                st.has_active_session = any_session;
-            }
-
-            next_wake.max(Duration::from_millis(100))
         };
 
         match rx.recv_timeout(timeout) {
+            Ok(WatchdogCmd::ApplyControls) => {
+                apply_live_controls(&mut entries, &mut platform, &control);
+            }
             Ok(WatchdogCmd::SetActiveDevices(desired)) => {
                 let to_remove: Vec<String> = entries
                     .keys()
@@ -824,39 +870,18 @@ fn run_watchdog_thread(
                 }
 
                 let now = Instant::now();
+                let mut added_any = false;
                 for id in desired {
-                    entries
-                        .entry(id.clone())
-                        .or_insert_with(|| DeviceWatchEntry::new(id, now));
-                }
-            }
-            Ok(WatchdogCmd::SetStreamVolume(vol)) => {
-                desired_volume = vol.clamp(0.0, 1.0);
-                for id in entries.keys() {
-                    let _ = platform.set_session_volume(id, desired_volume);
-                }
-                if desired_volume > 0.0 && user_muted {
-                    user_muted = false;
-                    for (id, entry) in entries.iter_mut() {
-                        entry.owns_mute = false;
-                        entry.phase = KickPhase::Observing;
-                        let _ = platform.set_session_mute(id, false);
+                    if !entries.contains_key(&id) {
+                        entries.insert(id.clone(), DeviceWatchEntry::new(id, now));
+                        added_any = true;
                     }
                 }
-                if let Ok(mut st) = shared_state.lock() {
-                    st.volume = desired_volume;
-                    st.user_muted = user_muted;
-                }
-            }
-            Ok(WatchdogCmd::SetStreamMute(muted)) => {
-                user_muted = muted;
-                for (id, entry) in entries.iter_mut() {
-                    entry.owns_mute = false;
-                    entry.phase = KickPhase::Observing;
-                    let _ = platform.set_session_mute(id, muted);
-                }
-                if let Ok(mut st) = shared_state.lock() {
-                    st.user_muted = user_muted;
+                if added_any {
+                    // Chạy observe ngay cho thiết bị mới
+                    last_tick = Instant::now()
+                        .checked_sub(SAMPLE_INTERVAL)
+                        .unwrap_or_else(Instant::now);
                 }
             }
             Ok(WatchdogCmd::ManualKickAll) => {

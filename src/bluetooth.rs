@@ -1,7 +1,6 @@
-use crate::audio_watchdog::{AudioStreamState, AudioWatchdogHandle};
+use crate::audio_watchdog::{AudioWatchdogHandle, SharedAudioControl};
 use crate::config::AppConfig;
 use crate::i18n::Language;
-use crate::media_control::{AvrcpMediaController, MediaAction, MediaMetadata};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -47,12 +46,9 @@ pub struct BtSnapshot {
     pub language: Language,
     pub devices: Vec<BtDeviceItem>,
     pub auto_reconnect_enabled: bool,
-    pub global_hotkeys_enabled: bool,
     pub any_connected: bool,
     pub connected_names: Vec<String>,
     pub bt_unavailable: bool,
-    pub media: MediaMetadata,
-    pub audio: AudioStreamState,
 }
 
 impl Default for BtSnapshot {
@@ -61,12 +57,9 @@ impl Default for BtSnapshot {
             language: Language::English,
             devices: Vec::new(),
             auto_reconnect_enabled: true,
-            global_hotkeys_enabled: true,
             any_connected: false,
             connected_names: Vec::new(),
             bt_unavailable: false,
-            media: MediaMetadata::default(),
-            audio: AudioStreamState::default(),
         }
     }
 }
@@ -81,11 +74,7 @@ pub enum BtCommand {
     ResetActiveAudio,
     ToggleDeviceAuto(String),
     SetGlobalAutoReconnect(bool),
-    SetGlobalHotkeys(bool),
-    MediaControl(MediaAction),
-    SetStreamVolume(f32),
-    AdjustStreamVolume(f32),
-    ToggleStreamMute,
+    SaveVolumeConfig(f32),
     InternalStateChanged(String),
     InternalBtLinkChanged(String),
     HardRebuildSilentSession(String),
@@ -132,6 +121,7 @@ impl Drop for BtLinkMonitor {
 pub struct BtController {
     pub tx: Sender<BtCommand>,
     pub snapshot: Arc<Mutex<BtSnapshot>>,
+    pub audio_control: Arc<SharedAudioControl>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -139,15 +129,12 @@ impl BtController {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<BtCommand>();
         let initial_cfg = AppConfig::load();
+        let watchdog = AudioWatchdogHandle::spawn(tx.clone(), initial_cfg.stream_volume);
+        let audio_control = Arc::clone(&watchdog.control);
+
         let snapshot = Arc::new(Mutex::new(BtSnapshot {
             language: initial_cfg.language,
             auto_reconnect_enabled: initial_cfg.auto_reconnect,
-            global_hotkeys_enabled: initial_cfg.global_hotkeys,
-            audio: AudioStreamState {
-                volume: initial_cfg.stream_volume,
-                user_muted: false,
-                has_active_session: false,
-            },
             ..BtSnapshot::default()
         }));
 
@@ -157,13 +144,14 @@ impl BtController {
         let handle = thread::Builder::new()
             .name("btreceiver-worker".to_string())
             .spawn(move || {
-                run_bt_worker(rx, tx_worker, snap_worker);
+                run_bt_worker(rx, tx_worker, snap_worker, watchdog, initial_cfg);
             })
             .expect("Failed to spawn Bluetooth worker thread");
 
         Self {
             tx,
             snapshot,
+            audio_control,
             join_handle: Some(handle),
         }
     }
@@ -343,18 +331,6 @@ fn is_truly_connected(
     true
 }
 
-fn collect_connected_pairs(
-    paired: &[(String, String)],
-    connections: &HashMap<String, ManagedConnection>,
-    bt_monitors: &HashMap<String, BtLinkMonitor>,
-) -> Vec<(String, String)> {
-    paired
-        .iter()
-        .filter(|(id, _)| is_truly_connected(id, connections, bt_monitors))
-        .cloned()
-        .collect()
-}
-
 fn open_clean_connection(
     id: &str,
     connections: &mut HashMap<String, ManagedConnection>,
@@ -415,14 +391,13 @@ fn run_bt_worker(
     rx: Receiver<BtCommand>,
     tx_self: Sender<BtCommand>,
     snapshot: Arc<Mutex<BtSnapshot>>,
+    mut watchdog: AudioWatchdogHandle,
+    mut config: AppConfig,
 ) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
 
-    let mut config = AppConfig::load();
-    let mut watchdog = AudioWatchdogHandle::spawn(tx_self.clone(), config.stream_volume);
-    let mut avrcp = AvrcpMediaController::new();
     let mut hwnd_raw: isize = 0;
 
     let mut paired: Vec<(String, String)> = Vec::new();
@@ -433,8 +408,6 @@ fn run_bt_worker(
 
     let mut connecting_id: Option<String> = None;
     let mut paused_by_user: HashSet<String> = HashSet::new();
-    let mut cached_media: MediaMetadata;
-    let mut last_volume_save: Option<Instant> = None;
 
     let mut last_disconnect_or_boot = Instant::now();
     let mut last_auto_attempt = Instant::now()
@@ -551,7 +524,6 @@ fn run_bt_worker(
                             connections: &HashMap<String, ManagedConnection>,
                             bt_monitors: &HashMap<String, BtLinkMonitor>,
                             watchdog: &AudioWatchdogHandle,
-                            media: &MediaMetadata,
                             config: &AppConfig,
                             connecting_id: &Option<String>,
                             paused_by_user: &HashSet<String>,
@@ -587,23 +559,15 @@ fn run_bt_worker(
         }
 
         watchdog.reconcile(connected_ids);
-        let audio_state = watchdog.current_state();
         let any_connected = !connected_names.is_empty();
 
         if let Ok(mut snap) = snapshot.lock() {
             snap.language = config.language;
             snap.devices = items;
             snap.auto_reconnect_enabled = config.auto_reconnect;
-            snap.global_hotkeys_enabled = config.global_hotkeys;
             snap.any_connected = any_connected;
             snap.connected_names = connected_names;
             snap.bt_unavailable = bt_unavailable;
-            snap.media = if any_connected {
-                media.clone()
-            } else {
-                MediaMetadata::default()
-            };
-            snap.audio = audio_state;
         }
         notify_ui(hwnd_raw);
     };
@@ -617,15 +581,12 @@ fn run_bt_worker(
         &mut config,
         &paused_by_user,
     );
-    let init_conn = collect_connected_pairs(&paired, &connections, &bt_monitors);
-    cached_media = avrcp.query_metadata(&init_conn);
     publish_snapshot(
         &paired,
         bt_unavailable,
         &connections,
         &bt_monitors,
         &watchdog,
-        &cached_media,
         &config,
         &connecting_id,
         &paused_by_user,
@@ -636,9 +597,8 @@ fn run_bt_worker(
         match rx.recv_timeout(Duration::from_millis(1000)) {
             Ok(cmd) => match cmd {
                 BtCommand::Shutdown => {
-                    if last_volume_save.is_some() {
-                        config.save();
-                    }
+                    config.stream_volume = watchdog.control.volume();
+                    config.save();
                     watchdog.shutdown();
                     connections.clear();
                     bt_monitors.clear();
@@ -661,7 +621,6 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
-                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
@@ -670,99 +629,9 @@ fn run_bt_worker(
                     }
                 }
 
-                BtCommand::SetGlobalHotkeys(enable) => {
-                    if config.global_hotkeys != enable {
-                        config.global_hotkeys = enable;
-                        config.save();
-                        publish_snapshot(
-                            &paired,
-                            bt_unavailable,
-                            &connections,
-                            &bt_monitors,
-                            &watchdog,
-                            &cached_media,
-                            &config,
-                            &connecting_id,
-                            &paused_by_user,
-                            hwnd_raw,
-                        );
-                    }
-                }
-
-                BtCommand::MediaControl(action) => {
-                    let conn_pairs = collect_connected_pairs(&paired, &connections, &bt_monitors);
-                    if !conn_pairs.is_empty() {
-                        let _ = avrcp.execute_action(&conn_pairs, action);
-                        thread::sleep(Duration::from_millis(120));
-                        cached_media = avrcp.query_metadata(&conn_pairs);
-                        publish_snapshot(
-                            &paired,
-                            bt_unavailable,
-                            &connections,
-                            &bt_monitors,
-                            &watchdog,
-                            &cached_media,
-                            &config,
-                            &connecting_id,
-                            &paused_by_user,
-                            hwnd_raw,
-                        );
-                    }
-                }
-
-                BtCommand::SetStreamVolume(vol) => {
-                    let clamped = vol.clamp(0.0, 1.0);
-                    config.stream_volume = clamped;
-                    watchdog.set_volume(clamped);
-                    last_volume_save = Some(Instant::now());
-                    publish_snapshot(
-                        &paired,
-                        bt_unavailable,
-                        &connections,
-                        &bt_monitors,
-                        &watchdog,
-                        &cached_media,
-                        &config,
-                        &connecting_id,
-                        &paused_by_user,
-                        hwnd_raw,
-                    );
-                }
-
-                BtCommand::AdjustStreamVolume(delta) => {
-                    let next = (config.stream_volume + delta).clamp(0.0, 1.0);
-                    config.stream_volume = next;
-                    watchdog.set_volume(next);
-                    last_volume_save = Some(Instant::now());
-                    publish_snapshot(
-                        &paired,
-                        bt_unavailable,
-                        &connections,
-                        &bt_monitors,
-                        &watchdog,
-                        &cached_media,
-                        &config,
-                        &connecting_id,
-                        &paused_by_user,
-                        hwnd_raw,
-                    );
-                }
-
-                BtCommand::ToggleStreamMute => {
-                    let cur = watchdog.current_state().user_muted;
-                    watchdog.set_mute(!cur);
-                    publish_snapshot(
-                        &paired,
-                        bt_unavailable,
-                        &connections,
-                        &bt_monitors,
-                        &watchdog,
-                        &cached_media,
-                        &config,
-                        &connecting_id,
-                        &paused_by_user,
-                        hwnd_raw,
-                    );
+                BtCommand::SaveVolumeConfig(vol) => {
+                    config.stream_volume = vol.clamp(0.0, 1.0);
+                    config.save();
                 }
 
                 BtCommand::WakeFromSuspend => {
@@ -790,7 +659,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -814,7 +682,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -832,7 +699,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -849,9 +715,6 @@ fn run_bt_worker(
                     connecting_id = None;
                     if ok {
                         config.remember_device(&id);
-                        let conn_pairs =
-                            collect_connected_pairs(&paired, &connections, &bt_monitors);
-                        cached_media = avrcp.query_metadata(&conn_pairs);
                     } else {
                         last_disconnect_or_boot = Instant::now();
                         last_auto_attempt = Instant::now();
@@ -863,7 +726,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -876,14 +738,12 @@ fn run_bt_worker(
                     if connections.remove(&id).is_some() {
                         last_closed_at.insert(id, Instant::now());
                     }
-                    cached_media = MediaMetadata::default();
                     publish_snapshot(
                         &paired,
                         bt_unavailable,
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -906,7 +766,6 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
-                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
@@ -926,7 +785,6 @@ fn run_bt_worker(
                             &connections,
                             &bt_monitors,
                             &watchdog,
-                            &cached_media,
                             &config,
                             &connecting_id,
                             &paused_by_user,
@@ -964,7 +822,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -997,7 +854,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -1040,7 +896,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -1075,7 +930,6 @@ fn run_bt_worker(
                         &connections,
                         &bt_monitors,
                         &watchdog,
-                        &cached_media,
                         &config,
                         &connecting_id,
                         &paused_by_user,
@@ -1092,15 +946,6 @@ fn run_bt_worker(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        // Lưu debounced stream_volume xuống đĩa sau khi người dùng kéo thanh trượt xong 1s
-        if let Some(ts) = last_volume_save {
-            if ts.elapsed() >= Duration::from_millis(900) {
-                config.save();
-                last_volume_save = None;
-            }
-        }
-
-        // Dọn các kết nối A2DP bị treo khi ACL phần cứng đã đứt
         let stale_ids: Vec<String> = connections
             .iter()
             .filter_map(|(id, mc)| {
@@ -1129,43 +974,11 @@ fn run_bt_worker(
                 &connections,
                 &bt_monitors,
                 &watchdog,
-                &cached_media,
                 &config,
                 &connecting_id,
                 &paused_by_user,
                 hwnd_raw,
             );
-        }
-
-        // Cập nhật trực tiếp thông tin bài hát AVRCP & trạng thái Mute/Volume mỗi giây khi đang kết nối
-        let conn_pairs = collect_connected_pairs(&paired, &connections, &bt_monitors);
-        if !conn_pairs.is_empty() {
-            let new_media = avrcp.query_metadata(&conn_pairs);
-            let new_audio = watchdog.current_state();
-            let state_changed = snapshot
-                .lock()
-                .map(|s| {
-                    s.media != new_media
-                        || s.audio.user_muted != new_audio.user_muted
-                        || (s.audio.volume - new_audio.volume).abs() > 0.005
-                        || s.audio.has_active_session != new_audio.has_active_session
-                })
-                .unwrap_or(false);
-            cached_media = new_media;
-            if state_changed {
-                publish_snapshot(
-                    &paired,
-                    bt_unavailable,
-                    &connections,
-                    &bt_monitors,
-                    &watchdog,
-                    &cached_media,
-                    &config,
-                    &connecting_id,
-                    &paused_by_user,
-                    hwnd_raw,
-                );
-            }
         }
 
         if !config.auto_reconnect || paired.is_empty() {
@@ -1189,7 +1002,10 @@ fn run_bt_worker(
             }
         }
 
-        if !conn_pairs.is_empty() {
+        let any_already_open = paired
+            .iter()
+            .any(|(id, _)| is_truly_connected(id, &connections, &bt_monitors));
+        if any_already_open {
             continue;
         }
 
@@ -1264,15 +1080,12 @@ fn run_bt_worker(
 
             if opened_now {
                 config.remember_device(&id);
-                let now_conn = collect_connected_pairs(&paired, &connections, &bt_monitors);
-                cached_media = avrcp.query_metadata(&now_conn);
                 publish_snapshot(
                     &paired,
                     bt_unavailable,
                     &connections,
                     &bt_monitors,
                     &watchdog,
-                    &cached_media,
                     &config,
                     &connecting_id,
                     &paused_by_user,

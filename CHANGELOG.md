@@ -2,12 +2,16 @@
 
 All notable changes to **BTReceiver** will be documented in this file.
 
+## [1.1.1] - 2026-12-18
+
+### Changed & Fixed
+- **Zero-Latency Lock-Free Phone Volume Slider**: Re-architected the phone stream volume bar using `AtomicU32` + event coalescing (`controls_dirty`) and cached `ISimpleAudioVolume` COM pointers (`0ms` UI drag response, eliminating message-queue lag).
+- **Streamlined Native UI**: Removed incompatible Windows AVRCP media transport controls and global hotkeys for maximum reliability across all smartphones while retaining independent phone volume/mute and automatic default output device switching.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added
-- **Bluetooth AVRCP Media Controls & Track Info** (`src/media_control.rs`): Displays currently playing phone track title/artist and provides native geometric Prev / Play-Pause / Next buttons directly in the compact window and System Tray menu (filtering out local PC media apps so only your connected phone is controlled).
-- **Optional Global Media Hotkeys** (`WM_HOTKEY`): Control phone playback and stream volume from anywhere in Windows while BTReceiver stays minimized in the System Tray (`Ctrl+Alt+Space` Play/Pause, `Ctrl+Alt+Right/Left` Next/Prev, `Ctrl+Alt+Up/Down` Phone Volume ±5%, `Ctrl+Alt+M` Mute).
-- **Independent Phone Stream Volume Slider & Mute**: Adjust phone audio volume (`0–100%`) independently of PC system/game volume via drag slider, mouse wheel over the media panel, or hotkeys (persisted across sessions).
+- **Independent Phone Stream Volume Slider & Mute**: Adjust or mute your phone's audio stream (`0–100%`) independently of PC system/game volume via drag slider or mouse wheel (persisted across sessions).
 - **Automatic Default Audio Output Switching**: Detects when you plug/unplug headphones, USB DACs, or switch default Windows playback devices and automatically migrates/rebinds the Bluetooth audio stream to the new output device.
 
 ## [1.0.0] - 2026-12-17

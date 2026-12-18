@@ -1,3 +1,4 @@
+use crate::audio_watchdog::SharedAudioControl;
 use crate::bluetooth::{BtSnapshot, DeviceConnStatus};
 use crate::config::is_autostart_enabled;
 use crate::i18n::Language;
@@ -22,10 +23,6 @@ pub const MENU_ID_REFRESH: usize = 2002;
 pub const MENU_ID_TOGGLE_AUTO: usize = 2003;
 pub const MENU_ID_TOGGLE_STARTUP: usize = 2004;
 pub const MENU_ID_RESET_AUDIO: usize = 2005;
-pub const MENU_ID_TOGGLE_HOTKEYS: usize = 2006;
-pub const MENU_ID_MEDIA_PLAY_PAUSE: usize = 2010;
-pub const MENU_ID_MEDIA_NEXT: usize = 2011;
-pub const MENU_ID_MEDIA_PREV: usize = 2012;
 pub const MENU_ID_TOGGLE_MUTE: usize = 2013;
 pub const MENU_ID_EXIT: usize = 2099;
 pub const MENU_ID_DEVICE_BASE: usize = 3000;
@@ -50,16 +47,20 @@ impl TrayManager {
         mgr
     }
 
-    pub fn re_add_after_explorer_restart(&mut self, snap: &BtSnapshot) {
+    pub fn re_add_after_explorer_restart(
+        &mut self,
+        snap: &BtSnapshot,
+        audio_ctl: &SharedAudioControl,
+    ) {
         self.added = false;
-        self.sync_with_snapshot(snap);
+        self.sync_with_snapshot(snap, audio_ctl);
     }
 
-    pub fn sync_with_snapshot(&mut self, snap: &BtSnapshot) {
+    pub fn sync_with_snapshot(&mut self, snap: &BtSnapshot, audio_ctl: &SharedAudioControl) {
         let tr = snap.language.strings();
         let tip = if snap.any_connected {
-            let pct = (snap.audio.volume * 100.0).round() as i32;
-            let vol_str = if snap.audio.user_muted {
+            let pct = (audio_ctl.volume() * 100.0).round() as i32;
+            let vol_str = if audio_ctl.is_muted() {
                 tr.volume_muted.to_string()
             } else {
                 format!("{}%", pct)
@@ -180,7 +181,7 @@ pub fn show_language_dropdown(
     }
 }
 
-pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
+pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot, is_muted: bool) -> usize {
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return 0;
@@ -237,31 +238,7 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
         if snap.any_connected {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let pp_lbl = to_wide(tr.tray_play_pause);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_ID_MEDIA_PLAY_PAUSE,
-                PCWSTR(pp_lbl.as_ptr()),
-            );
-
-            let next_lbl = to_wide(tr.tray_next_track);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_ID_MEDIA_NEXT,
-                PCWSTR(next_lbl.as_ptr()),
-            );
-
-            let prev_lbl = to_wide(tr.tray_prev_track);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_ID_MEDIA_PREV,
-                PCWSTR(prev_lbl.as_ptr()),
-            );
-
-            let mute_flag = if snap.audio.user_muted {
+            let mute_flag = if is_muted {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
@@ -296,19 +273,6 @@ pub fn show_tray_context_menu(hwnd: HWND, snap: &BtSnapshot) -> usize {
             auto_flag,
             MENU_ID_TOGGLE_AUTO,
             PCWSTR(auto_lbl.as_ptr()),
-        );
-
-        let hk_flag = if snap.global_hotkeys_enabled {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        };
-        let hk_lbl = to_wide(tr.opt_global_hotkeys);
-        let _ = AppendMenuW(
-            hmenu,
-            hk_flag,
-            MENU_ID_TOGGLE_HOTKEYS,
-            PCWSTR(hk_lbl.as_ptr()),
         );
 
         let startup_flag = if is_autostart_enabled() {

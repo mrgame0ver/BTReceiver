@@ -21,8 +21,6 @@ pub struct AppConfig {
     pub language: Language,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
-    #[serde(default = "default_true")]
-    pub global_hotkeys: bool,
     #[serde(default = "default_one")]
     pub stream_volume: f32,
     #[serde(default)]
@@ -44,7 +42,6 @@ impl Default for AppConfig {
         Self {
             language: Language::English,
             auto_reconnect: true,
-            global_hotkeys: true,
             stream_volume: 1.0,
             remembered_devices: HashSet::new(),
             last_connected_id: None,

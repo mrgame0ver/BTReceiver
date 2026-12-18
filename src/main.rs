@@ -5,9 +5,9 @@ mod bluetooth;
 mod config;
 mod i18n;
 mod icon;
-mod media_control;
 mod tray;
 
+use audio_watchdog::SharedAudioControl;
 use bluetooth::{BtCommand, BtController, BtSnapshot, DeviceConnStatus, WM_BT_UPDATED};
 use config::{
     is_autostart_enabled, is_system_light_theme, set_autostart_enabled,
@@ -15,14 +15,12 @@ use config::{
 };
 use i18n::Language;
 use icon::create_status_icon;
-use media_control::MediaAction;
 use std::cell::RefCell;
+use std::sync::Arc;
 use tray::{
-    MENU_ID_DEVICE_BASE, MENU_ID_EXIT, MENU_ID_LANG_BASE, MENU_ID_MEDIA_NEXT,
-    MENU_ID_MEDIA_PLAY_PAUSE, MENU_ID_MEDIA_PREV, MENU_ID_OPEN_UI, MENU_ID_REFRESH,
-    MENU_ID_RESET_AUDIO, MENU_ID_TOGGLE_AUTO, MENU_ID_TOGGLE_HOTKEYS, MENU_ID_TOGGLE_MUTE,
-    MENU_ID_TOGGLE_STARTUP, TrayManager, WM_TRAYICON, show_language_dropdown,
-    show_tray_context_menu,
+    MENU_ID_DEVICE_BASE, MENU_ID_EXIT, MENU_ID_LANG_BASE, MENU_ID_OPEN_UI, MENU_ID_REFRESH,
+    MENU_ID_RESET_AUDIO, MENU_ID_TOGGLE_AUTO, MENU_ID_TOGGLE_MUTE, MENU_ID_TOGGLE_STARTUP,
+    TrayManager, WM_TRAYICON, show_language_dropdown, show_tray_context_menu,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -46,10 +44,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
-    UnregisterHotKey, VK_DOWN, VK_LEFT, VK_M, VK_RIGHT, VK_SPACE, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, HWND_TOP, IDC_ARROW, IsIconic,
@@ -57,19 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SIZE_MINIMIZED,
     SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
-
-const HOTKEY_PLAY_PAUSE: i32 = 9101;
-const HOTKEY_NEXT_TRACK: i32 = 9102;
-const HOTKEY_PREV_TRACK: i32 = 9103;
-const HOTKEY_VOL_UP: i32 = 9104;
-const HOTKEY_VOL_DOWN: i32 = 9105;
-const HOTKEY_MUTE_TOGGLE: i32 = 9106;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -149,13 +137,9 @@ enum HitZone {
     RefreshBtn,
     DeviceActionBtn(usize),
     DeviceAutoChk(usize),
-    MediaPrevBtn,
-    MediaPlayPauseBtn,
-    MediaNextBtn,
     MuteBtn,
     VolumeSlider,
     ToggleGlobalAuto,
-    ToggleGlobalHotkeys,
     ToggleStartupWin,
 }
 
@@ -180,10 +164,9 @@ struct UiApp {
     msg_show_existing: u32,
     hit_rects: Vec<HitRect>,
     lang_btn_rect: RECT,
-    media_panel_rect: RECT,
+    volume_panel_rect: RECT,
     slider_track_rect: RECT,
     dragging_volume: bool,
-    hotkeys_registered: bool,
     hover_zone: HitZone,
     pressed_zone: HitZone,
     last_mouse_pt: POINT,
@@ -200,33 +183,6 @@ thread_local! {
 
 fn scale_px(val: i32, dpi: u32) -> i32 {
     ((val as i64 * dpi as i64 + 48) / 96) as i32
-}
-
-fn sync_global_hotkeys(hwnd: HWND, should_enable: bool, currently_registered: &mut bool) {
-    unsafe {
-        if should_enable && !*currently_registered {
-            let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-            let _ = RegisterHotKey(hwnd, HOTKEY_PLAY_PAUSE, mods, VK_SPACE.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_NEXT_TRACK, mods, VK_RIGHT.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_PREV_TRACK, mods, VK_LEFT.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_VOL_UP, mods, VK_UP.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_VOL_DOWN, mods, VK_DOWN.0 as u32);
-            let _ = RegisterHotKey(hwnd, HOTKEY_MUTE_TOGGLE, mods, VK_M.0 as u32);
-            *currently_registered = true;
-        } else if !should_enable && *currently_registered {
-            for id in [
-                HOTKEY_PLAY_PAUSE,
-                HOTKEY_NEXT_TRACK,
-                HOTKEY_PREV_TRACK,
-                HOTKEY_VOL_UP,
-                HOTKEY_VOL_DOWN,
-                HOTKEY_MUTE_TOGGLE,
-            ] {
-                let _ = UnregisterHotKey(hwnd, id);
-            }
-            *currently_registered = false;
-        }
-    }
 }
 
 fn apply_window_theme(hwnd: HWND, light: bool) {
@@ -296,10 +252,9 @@ fn main() {
             msg_show_existing,
             hit_rects: Vec::new(),
             lang_btn_rect: RECT::default(),
-            media_panel_rect: RECT::default(),
+            volume_panel_rect: RECT::default(),
             slider_track_rect: RECT::default(),
             dragging_volume: false,
-            hotkeys_registered: false,
             hover_zone: HitZone::None,
             pressed_zone: HitZone::None,
             last_mouse_pt: POINT::default(),
@@ -342,8 +297,8 @@ fn main() {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
 
-        let init_w = 356;
-        let init_h = 394;
+        let init_w = 342;
+        let init_h = 338;
         let pos_x = (work_area.right - init_w - 12).max(work_area.left + 8);
         let pos_y = (work_area.bottom - init_h - 12).max(work_area.top + 8);
 
@@ -430,6 +385,55 @@ fn volume_from_slider_x(track: RECT, mouse_x: i32) -> f32 {
     ((mouse_x - track.left) as f32 / span).clamp(0.0, 1.0)
 }
 
+fn clone_bt_tx() -> Option<std::sync::mpsc::Sender<BtCommand>> {
+    APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|opt| opt.as_ref().map(|a| a.bt.tx.clone()))
+    })
+}
+
+fn clone_audio_ctl() -> Option<Arc<SharedAudioControl>> {
+    APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|opt| opt.as_ref().map(|a| Arc::clone(&a.bt.audio_control)))
+    })
+}
+
+fn clone_bt_snapshot() -> Option<BtSnapshot> {
+    APP_STATE.with(|cell| {
+        cell.try_borrow().ok().and_then(|opt| {
+            opt.as_ref().map(|app| {
+                app.bt
+                    .snapshot
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default()
+            })
+        })
+    })
+}
+
+fn refresh_tray_tooltip() {
+    APP_STATE.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_mut() {
+                let snap = app
+                    .bt
+                    .snapshot
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let ctl = Arc::clone(&app.bt.audio_control);
+                if let Some(tray) = app.tray.as_mut() {
+                    tray.sync_with_snapshot(&snap, &ctl);
+                }
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -460,8 +464,9 @@ unsafe extern "system" fn wnd_proc(
                         .lock()
                         .map(|s| s.clone())
                         .unwrap_or_default();
+                    let ctl = Arc::clone(&app.bt.audio_control);
                     if let Some(tray) = app.tray.as_mut() {
-                        tray.re_add_after_explorer_restart(&snap);
+                        tray.re_add_after_explorer_restart(&snap, &ctl);
                     }
                 }
             }
@@ -485,22 +490,25 @@ unsafe extern "system" fn wnd_proc(
                             .lock()
                             .map(|s| s.clone())
                             .unwrap_or_default();
-                        return Some((app.icon_idle, app.icon_connected, snap, app.bt.tx.clone()));
+                        return Some((
+                            app.icon_idle,
+                            app.icon_connected,
+                            snap,
+                            Arc::clone(&app.bt.audio_control),
+                            app.bt.tx.clone(),
+                        ));
                     }
                 }
                 None
             });
 
-            if let Some((icon_idle, icon_connected, snap, tx)) = icons_and_snap {
+            if let Some((icon_idle, icon_connected, snap, ctl, tx)) = icons_and_snap {
                 let mut tray = TrayManager::new(hwnd, icon_idle, icon_connected);
-                tray.sync_with_snapshot(&snap);
-                let mut hk_reg = false;
-                sync_global_hotkeys(hwnd, snap.global_hotkeys_enabled, &mut hk_reg);
+                tray.sync_with_snapshot(&snap, &ctl);
                 APP_STATE.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut() {
                         if let Some(app) = opt.as_mut() {
                             app.tray = Some(tray);
-                            app.hotkeys_registered = hk_reg;
                         }
                     }
                 });
@@ -509,36 +517,8 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
 
-        WM_HOTKEY => {
-            if let Some(tx) = clone_bt_tx() {
-                match wparam.0 as i32 {
-                    HOTKEY_PLAY_PAUSE => {
-                        let _ = tx.send(BtCommand::MediaControl(MediaAction::PlayPause));
-                    }
-                    HOTKEY_NEXT_TRACK => {
-                        let _ = tx.send(BtCommand::MediaControl(MediaAction::Next));
-                    }
-                    HOTKEY_PREV_TRACK => {
-                        let _ = tx.send(BtCommand::MediaControl(MediaAction::Previous));
-                    }
-                    HOTKEY_VOL_UP => {
-                        let _ = tx.send(BtCommand::AdjustStreamVolume(0.05));
-                    }
-                    HOTKEY_VOL_DOWN => {
-                        let _ = tx.send(BtCommand::AdjustStreamVolume(-0.05));
-                    }
-                    HOTKEY_MUTE_TOGGLE => {
-                        let _ = tx.send(BtCommand::ToggleStreamMute);
-                    }
-                    _ => {}
-                }
-            }
-            LRESULT(0)
-        }
-
         WM_BT_UPDATED => {
             let mut icon_to_set = None;
-            let mut hk_sync: Option<(bool, bool)> = None;
             APP_STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
@@ -548,30 +528,18 @@ unsafe extern "system" fn wnd_proc(
                             .lock()
                             .map(|s| s.clone())
                             .unwrap_or_default();
+                        let ctl = Arc::clone(&app.bt.audio_control);
                         if let Some(tray) = app.tray.as_mut() {
-                            tray.sync_with_snapshot(&snap);
+                            tray.sync_with_snapshot(&snap, &ctl);
                         }
                         icon_to_set = Some(if snap.any_connected {
                             app.icon_connected
                         } else {
                             app.icon_idle
                         });
-                        if app.hotkeys_registered != snap.global_hotkeys_enabled {
-                            hk_sync = Some((snap.global_hotkeys_enabled, app.hotkeys_registered));
-                        }
                     }
                 }
             });
-            if let Some((want_hk, mut cur_reg)) = hk_sync {
-                sync_global_hotkeys(hwnd, want_hk, &mut cur_reg);
-                APP_STATE.with(|cell| {
-                    if let Ok(mut opt) = cell.try_borrow_mut() {
-                        if let Some(app) = opt.as_mut() {
-                            app.hotkeys_registered = cur_reg;
-                        }
-                    }
-                });
-            }
             if let Some(ic) = icon_to_set {
                 let _ = PostMessageW(hwnd, WM_SETICON, WPARAM(0), LPARAM(ic.0 as isize));
             }
@@ -657,8 +625,9 @@ unsafe extern "system" fn wnd_proc(
                     toggle_window_visibility(hwnd);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let muted = clone_audio_ctl().map(|c| c.is_muted()).unwrap_or(false);
                     if let Some(snap) = clone_bt_snapshot() {
-                        let cmd = show_tray_context_menu(hwnd, &snap);
+                        let cmd = show_tray_context_menu(hwnd, &snap, muted);
                         handle_tray_command(hwnd, cmd, &snap);
                     }
                 }
@@ -669,16 +638,41 @@ unsafe extern "system" fn wnd_proc(
 
         WM_ERASEBKGND => LRESULT(1),
 
+        WM_CAPTURECHANGED => {
+            // Đảm bảo nhả ngay cờ kéo thanh trượt nếu người dùng chuyển cửa sổ (Alt+Tab) giữa chừng
+            let mut final_vol: Option<f32> = None;
+            APP_STATE.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_mut() {
+                        if app.dragging_volume {
+                            app.dragging_volume = false;
+                            final_vol = Some(app.bt.audio_control.volume());
+                        }
+                        app.pressed_zone = HitZone::None;
+                    }
+                }
+            });
+            if let Some(v) = final_vol {
+                if let Some(tx) = clone_bt_tx() {
+                    let _ = tx.send(BtCommand::SaveVolumeConfig(v));
+                }
+                refresh_tray_tooltip();
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+
         WM_MOUSEMOVE => {
             let x = (lparam.0 as i16) as i32;
             let y = ((lparam.0 >> 16) as i16) as i32;
-            let mut drag_vol: Option<f32> = None;
             let changed = APP_STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
                         app.last_mouse_pt = POINT { x, y };
                         if app.dragging_volume {
-                            drag_vol = Some(volume_from_slider_x(app.slider_track_rect, x));
+                            // Ghi thẳng vào biến nguyên tử (AtomicU32) - KHÔNG gửi qua hàng đợi Bluetooth!
+                            let v = volume_from_slider_x(app.slider_track_rect, x);
+                            app.bt.audio_control.set_volume(v);
                             return true;
                         }
                         let mut found = HitZone::None;
@@ -696,11 +690,6 @@ unsafe extern "system" fn wnd_proc(
                 }
                 false
             });
-            if let Some(v) = drag_vol {
-                if let Some(tx) = clone_bt_tx() {
-                    let _ = tx.send(BtCommand::SetStreamVolume(v));
-                }
-            }
             if changed {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -712,24 +701,21 @@ unsafe extern "system" fn wnd_proc(
             let dpi = GetDpiForWindow(hwnd).max(96);
             let step = scale_px(32, dpi);
 
-            let mut adjust_vol: Option<f32> = None;
+            let mut vol_saved: Option<f32> = None;
             let changed = APP_STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
                         let mx = app.last_mouse_pt.x;
                         let my = app.last_mouse_pt.y;
-                        // Nếu con trỏ đang đặt trên khung Media/Volume thì cuộn chuột sẽ tăng/giảm âm lượng điện thoại
-                        if mx >= app.media_panel_rect.left
-                            && mx < app.media_panel_rect.right
-                            && my >= app.media_panel_rect.top
-                            && my < app.media_panel_rect.bottom
+                        if mx >= app.volume_panel_rect.left
+                            && mx < app.volume_panel_rect.right
+                            && my >= app.volume_panel_rect.top
+                            && my < app.volume_panel_rect.bottom
                         {
-                            if delta > 0 {
-                                adjust_vol = Some(0.05);
-                            } else if delta < 0 {
-                                adjust_vol = Some(-0.05);
-                            }
-                            return false;
+                            let dv = if delta > 0 { 0.05 } else { -0.05 };
+                            let nv = app.bt.audio_control.adjust_volume(dv);
+                            vol_saved = Some(nv);
+                            return true;
                         }
 
                         let old = app.scroll_offset;
@@ -744,11 +730,13 @@ unsafe extern "system" fn wnd_proc(
                 false
             });
 
-            if let Some(dv) = adjust_vol {
+            if let Some(nv) = vol_saved {
                 if let Some(tx) = clone_bt_tx() {
-                    let _ = tx.send(BtCommand::AdjustStreamVolume(dv));
+                    let _ = tx.send(BtCommand::SaveVolumeConfig(nv));
                 }
-            } else if changed {
+                refresh_tray_tooltip();
+            }
+            if changed {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -757,8 +745,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 as i16) as i32;
             let y = ((lparam.0 >> 16) as i16) as i32;
-            let _ = SetCapture(hwnd);
-            let mut immediate_vol: Option<f32> = None;
+            let mut should_capture = false;
             APP_STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
@@ -769,20 +756,22 @@ unsafe extern "system" fn wnd_proc(
                                 break;
                             }
                         }
+                        if found != HitZone::None {
+                            should_capture = true;
+                        }
                         if found == HitZone::VolumeSlider {
                             app.dragging_volume = true;
-                            immediate_vol = Some(volume_from_slider_x(app.slider_track_rect, x));
+                            let v = volume_from_slider_x(app.slider_track_rect, x);
+                            app.bt.audio_control.set_volume(v);
                         }
                         app.pressed_zone = found;
                     }
                 }
             });
-            if let Some(v) = immediate_vol {
-                if let Some(tx) = clone_bt_tx() {
-                    let _ = tx.send(BtCommand::SetStreamVolume(v));
-                }
+            if should_capture {
+                let _ = SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
             }
-            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
 
@@ -791,12 +780,14 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 as i16) as i32;
             let y = ((lparam.0 >> 16) as i16) as i32;
 
+            let mut finished_drag_vol: Option<f32> = None;
             let clicked_zone = APP_STATE.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_mut() {
                         let was_dragging = std::mem::replace(&mut app.dragging_volume, false);
                         let pressed = std::mem::replace(&mut app.pressed_zone, HitZone::None);
                         if was_dragging {
+                            finished_drag_vol = Some(app.bt.audio_control.volume());
                             return HitZone::None;
                         }
                         for hr in &app.hit_rects {
@@ -809,7 +800,12 @@ unsafe extern "system" fn wnd_proc(
                 HitZone::None
             });
 
-            if clicked_zone != HitZone::None {
+            if let Some(v) = finished_drag_vol {
+                if let Some(tx) = clone_bt_tx() {
+                    let _ = tx.send(BtCommand::SaveVolumeConfig(v));
+                }
+                refresh_tray_tooltip();
+            } else if clicked_zone != HitZone::None {
                 handle_ui_click(hwnd, clicked_zone);
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -832,8 +828,6 @@ unsafe extern "system" fn wnd_proc(
                         .and_then(|mut opt| opt.take())
                 });
                 if let Some(mut app) = cleanup {
-                    let mut reg = app.hotkeys_registered;
-                    sync_global_hotkeys(hwnd, false, &mut reg);
                     if let Some(mut tray) = app.tray.take() {
                         tray.remove();
                     }
@@ -850,8 +844,6 @@ unsafe extern "system" fn wnd_proc(
                     .and_then(|mut opt| opt.take())
             });
             if let Some(mut app) = cleanup {
-                let mut reg = app.hotkeys_registered;
-                sync_global_hotkeys(hwnd, false, &mut reg);
                 if let Some(mut tray) = app.tray.take() {
                     tray.remove();
                 }
@@ -865,28 +857,6 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn clone_bt_tx() -> Option<std::sync::mpsc::Sender<BtCommand>> {
-    APP_STATE.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|opt| opt.as_ref().map(|a| a.bt.tx.clone()))
-    })
-}
-
-fn clone_bt_snapshot() -> Option<BtSnapshot> {
-    APP_STATE.with(|cell| {
-        cell.try_borrow().ok().and_then(|opt| {
-            opt.as_ref().map(|app| {
-                app.bt
-                    .snapshot
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_default()
-            })
-        })
-    })
-}
-
 fn handle_tray_command(hwnd: HWND, cmd: usize, snap: &BtSnapshot) {
     match cmd {
         0 => {}
@@ -898,24 +868,13 @@ fn handle_tray_command(hwnd: HWND, cmd: usize, snap: &BtSnapshot) {
                 let _ = tx.send(BtCommand::RefreshDevices);
             }
         }
-        MENU_ID_MEDIA_PLAY_PAUSE => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::PlayPause));
-            }
-        }
-        MENU_ID_MEDIA_NEXT => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::Next));
-            }
-        }
-        MENU_ID_MEDIA_PREV => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::Previous));
-            }
-        }
         MENU_ID_TOGGLE_MUTE => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::ToggleStreamMute);
+            if let Some(ctl) = clone_audio_ctl() {
+                ctl.toggle_mute();
+            }
+            refresh_tray_tooltip();
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
             }
         }
         MENU_ID_RESET_AUDIO => {
@@ -926,11 +885,6 @@ fn handle_tray_command(hwnd: HWND, cmd: usize, snap: &BtSnapshot) {
         MENU_ID_TOGGLE_AUTO => {
             if let Some(tx) = clone_bt_tx() {
                 let _ = tx.send(BtCommand::SetGlobalAutoReconnect(!snap.auto_reconnect_enabled));
-            }
-        }
-        MENU_ID_TOGGLE_HOTKEYS => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::SetGlobalHotkeys(!snap.global_hotkeys_enabled));
             }
         }
         MENU_ID_TOGGLE_STARTUP => {
@@ -1018,25 +972,11 @@ fn handle_ui_click(hwnd: HWND, zone: HitZone) {
                 let _ = tx.send(BtCommand::RefreshDevices);
             }
         }
-        HitZone::MediaPrevBtn => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::Previous));
-            }
-        }
-        HitZone::MediaPlayPauseBtn => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::PlayPause));
-            }
-        }
-        HitZone::MediaNextBtn => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::MediaControl(MediaAction::Next));
-            }
-        }
         HitZone::MuteBtn => {
-            if let Some(tx) = clone_bt_tx() {
-                let _ = tx.send(BtCommand::ToggleStreamMute);
+            if let Some(ctl) = clone_audio_ctl() {
+                ctl.toggle_mute();
             }
+            refresh_tray_tooltip();
         }
         HitZone::DeviceActionBtn(idx) => {
             if let (Some(snap), Some(tx)) = (clone_bt_snapshot(), clone_bt_tx()) {
@@ -1059,11 +999,6 @@ fn handle_ui_click(hwnd: HWND, zone: HitZone) {
         HitZone::ToggleGlobalAuto => {
             if let (Some(snap), Some(tx)) = (clone_bt_snapshot(), clone_bt_tx()) {
                 let _ = tx.send(BtCommand::SetGlobalAutoReconnect(!snap.auto_reconnect_enabled));
-            }
-        }
-        HitZone::ToggleGlobalHotkeys => {
-            if let (Some(snap), Some(tx)) = (clone_bt_snapshot(), clone_bt_tx()) {
-                let _ = tx.send(BtCommand::SetGlobalHotkeys(!snap.global_hotkeys_enabled));
             }
         }
         HitZone::ToggleStartupWin => {
@@ -1200,23 +1135,7 @@ unsafe fn draw_button(
     draw_text_str(hdc, label, rc, txt_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-#[derive(Clone, Copy)]
-enum TransportGlyph {
-    Previous,
-    Play,
-    Pause,
-    Next,
-    Speaker(bool),
-}
-
-/// Vẽ các ký hiệu Media & Loa bằng hình học vector phẳng GDI sắc nét (tuyệt đối không dùng emoji)
-unsafe fn draw_transport_glyph(
-    hdc: HDC,
-    rc: RECT,
-    glyph: TransportGlyph,
-    color: COLORREF,
-    dpi: u32,
-) {
+unsafe fn draw_speaker_glyph(hdc: HDC, rc: RECT, muted: bool, color: COLORREF, dpi: u32) {
     let cx = (rc.left + rc.right) / 2;
     let cy = (rc.top + rc.bottom) / 2;
     let s = |v: i32| scale_px(v, dpi).max(1);
@@ -1226,93 +1145,35 @@ unsafe fn draw_transport_glyph(
     let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
 
-    match glyph {
-        TransportGlyph::Play => {
-            let pts = [
-                POINT { x: cx - s(3), y: cy - s(5) },
-                POINT { x: cx + s(5), y: cy },
-                POINT { x: cx - s(3), y: cy + s(5) },
-            ];
-            let _ = Polygon(hdc, &pts);
-        }
-        TransportGlyph::Pause => {
-            let r1 = RECT {
-                left: cx - s(4),
-                top: cy - s(5),
-                right: cx - s(1),
-                bottom: cy + s(5),
-            };
-            let r2 = RECT {
-                left: cx + s(1),
-                top: cy - s(5),
-                right: cx + s(4),
-                bottom: cy + s(5),
-            };
-            FillRect(hdc, &r1, brush);
-            FillRect(hdc, &r2, brush);
-        }
-        TransportGlyph::Previous => {
-            let bar = RECT {
-                left: cx - s(5),
-                top: cy - s(5),
-                right: cx - s(3),
-                bottom: cy + s(5),
-            };
-            FillRect(hdc, &bar, brush);
-            let pts = [
-                POINT { x: cx + s(4), y: cy - s(5) },
-                POINT { x: cx - s(2), y: cy },
-                POINT { x: cx + s(4), y: cy + s(5) },
-            ];
-            let _ = Polygon(hdc, &pts);
-        }
-        TransportGlyph::Next => {
-            let bar = RECT {
-                left: cx + s(3),
-                top: cy - s(5),
-                right: cx + s(5),
-                bottom: cy + s(5),
-            };
-            FillRect(hdc, &bar, brush);
-            let pts = [
-                POINT { x: cx - s(4), y: cy - s(5) },
-                POINT { x: cx + s(2), y: cy },
-                POINT { x: cx - s(4), y: cy + s(5) },
-            ];
-            let _ = Polygon(hdc, &pts);
-        }
-        TransportGlyph::Speaker(muted) => {
-            let sx = cx - s(2);
-            let cone = [
-                POINT { x: sx - s(4), y: cy - s(2) },
-                POINT { x: sx - s(1), y: cy - s(2) },
-                POINT { x: sx + s(3), y: cy - s(5) },
-                POINT { x: sx + s(3), y: cy + s(5) },
-                POINT { x: sx - s(1), y: cy + s(2) },
-                POINT { x: sx - s(4), y: cy + s(2) },
-            ];
-            let _ = Polygon(hdc, &cone);
+    let sx = cx - s(2);
+    let cone = [
+        POINT { x: sx - s(4), y: cy - s(2) },
+        POINT { x: sx - s(1), y: cy - s(2) },
+        POINT { x: sx + s(3), y: cy - s(5) },
+        POINT { x: sx + s(3), y: cy + s(5) },
+        POINT { x: sx - s(1), y: cy + s(2) },
+        POINT { x: sx - s(4), y: cy + s(2) },
+    ];
+    let _ = Polygon(hdc, &cone);
 
-            let wave_pen = CreatePen(PS_SOLID, s(1), color);
-            SelectObject(hdc, HGDIOBJ(wave_pen.0));
-            if muted {
-                let _ = MoveToEx(hdc, sx + s(5), cy - s(3), None);
-                let _ = LineTo(hdc, sx + s(10), cy + s(3));
-                let _ = MoveToEx(hdc, sx + s(10), cy - s(3), None);
-                let _ = LineTo(hdc, sx + s(5), cy + s(3));
-            } else {
-                let _ = MoveToEx(hdc, sx + s(6), cy - s(3), None);
-                let _ = LineTo(hdc, sx + s(7), cy);
-                let _ = LineTo(hdc, sx + s(6), cy + s(3));
+    let wave_pen = CreatePen(PS_SOLID, s(1), color);
+    SelectObject(hdc, HGDIOBJ(wave_pen.0));
+    if muted {
+        let _ = MoveToEx(hdc, sx + s(5), cy - s(3), None);
+        let _ = LineTo(hdc, sx + s(10), cy + s(3));
+        let _ = MoveToEx(hdc, sx + s(10), cy - s(3), None);
+        let _ = LineTo(hdc, sx + s(5), cy + s(3));
+    } else {
+        let _ = MoveToEx(hdc, sx + s(6), cy - s(3), None);
+        let _ = LineTo(hdc, sx + s(7), cy);
+        let _ = LineTo(hdc, sx + s(6), cy + s(3));
 
-                let _ = MoveToEx(hdc, sx + s(8), cy - s(5), None);
-                let _ = LineTo(hdc, sx + s(10), cy);
-                let _ = LineTo(hdc, sx + s(8), cy + s(5));
-            }
-            SelectObject(hdc, HGDIOBJ(pen.0));
-            let _ = DeleteObject(wave_pen);
-        }
+        let _ = MoveToEx(hdc, sx + s(8), cy - s(5), None);
+        let _ = LineTo(hdc, sx + s(10), cy);
+        let _ = LineTo(hdc, sx + s(8), cy + s(5));
     }
+    SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = DeleteObject(wave_pen);
 
     SelectObject(hdc, old_p);
     SelectObject(hdc, old_b);
@@ -1359,7 +1220,8 @@ unsafe fn draw_volume_slider(
     }
 
     let thumb_r = s(6).max(4);
-    let thumb_x = (bar_rc.left + fill_w).clamp(bar_rc.left + thumb_r / 2, bar_rc.right - thumb_r / 2);
+    let thumb_x =
+        (bar_rc.left + fill_w).clamp(bar_rc.left + thumb_r / 2, bar_rc.right - thumb_r / 2);
     let thumb_col = if enabled && !muted {
         pal.slider_thumb
     } else {
@@ -1424,7 +1286,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let s = |v: i32| scale_px(v, dpi);
 
-    let (snap, hover_zone, pressed_zone, scroll_offset, autostart_on, light_theme) =
+    let (snap, cur_vol, cur_muted, hover_zone, pressed_zone, scroll_offset, autostart_on, light_theme) =
         APP_STATE.with(|cell| {
             if let Ok(opt) = cell.try_borrow() {
                 if let Some(app) = opt.as_ref() {
@@ -1436,6 +1298,8 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
                         .unwrap_or_default();
                     return (
                         snap,
+                        app.bt.audio_control.volume(),
+                        app.bt.audio_control.is_muted(),
                         app.hover_zone.clone(),
                         app.pressed_zone.clone(),
                         app.scroll_offset,
@@ -1446,6 +1310,8 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
             }
             (
                 BtSnapshot::default(),
+                1.0,
+                false,
                 HitZone::None,
                 HitZone::None,
                 0,
@@ -1473,7 +1339,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     let mut hits: Vec<HitRect> = Vec::new();
     let pad = s(10);
 
-    // 1. Thanh tiêu đề trên cùng: Nhãn trái + Nút EN v + Nút Refresh
+    // 1. Thanh đầu trang: Nhãn trái + Nút EN v + Nút Refresh
     let top_y = s(8);
     let top_h = s(24);
     let refresh_w = match snap.language {
@@ -1541,17 +1407,17 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         zone: HitZone::RefreshBtn,
     });
 
-    // 2. Tính tọa độ 3 checkbox dưới đáy & Khung Media/Volume ngay phía trên
-    let footer_h = s(74);
+    // 2. Hai dòng tùy chọn checkbox ở cuối + Thanh trượt âm lượng riêng 1 hàng gọn gàng
+    let footer_h = s(50);
     let footer_top = height - footer_h - s(6);
 
-    let media_h = s(64);
-    let media_top = footer_top - media_h - s(8);
-    let media_rc = RECT {
+    let vol_panel_h = s(36);
+    let vol_panel_top = footer_top - vol_panel_h - s(8);
+    let vol_panel_rc = RECT {
         left: pad,
-        top: media_top,
+        top: vol_panel_top,
         right: width - pad,
-        bottom: media_top + media_h,
+        bottom: vol_panel_top + vol_panel_h,
     };
 
     // 3. Khung danh sách thiết bị Bluetooth ở giữa
@@ -1559,7 +1425,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         left: pad,
         top: top_y + top_h + s(6),
         right: width - pad,
-        bottom: (media_top - s(7)).max(top_y + top_h + s(50)),
+        bottom: (vol_panel_top - s(7)).max(top_y + top_h + s(50)),
     };
     draw_box(mem_dc, list_rc, s(4), pal.panel_bg, Some(pal.border));
 
@@ -1741,127 +1607,21 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
 
     let _ = RestoreDC(mem_dc, clip_saved);
 
-    // 4. KHUNG ĐIỀU KHIỂN NHẠC AVRCP & THANH TRƯỢT ÂM LƯỢNG ĐIỆN THOẠI RIÊNG
-    draw_box(mem_dc, media_rc, s(4), pal.panel_bg, Some(pal.border));
-    let media_active = snap.any_connected;
-
-    // Hàng trên: Tên bài hát / Nghệ sĩ + 3 nút [|<] [>/||] [>|]
-    let tbtn_w = s(27);
-    let tbtn_h = s(22);
-    let tbtn_y = media_rc.top + s(6);
-    let next_rc = RECT {
-        left: media_rc.right - s(8) - tbtn_w,
-        top: tbtn_y,
-        right: media_rc.right - s(8),
-        bottom: tbtn_y + tbtn_h,
-    };
-    let pp_rc = RECT {
-        left: next_rc.left - s(4) - tbtn_w,
-        top: tbtn_y,
-        right: next_rc.left - s(4),
-        bottom: tbtn_y + tbtn_h,
-    };
-    let prev_rc = RECT {
-        left: pp_rc.left - s(4) - tbtn_w,
-        top: tbtn_y,
-        right: pp_rc.left - s(4),
-        bottom: tbtn_y + tbtn_h,
-    };
-
-    let glyph_col = if media_active {
+    // 4. THANH TRƯỢT ÂM LƯỢNG ĐIỆN THOẠI ĐỘC LẬP 1 HÀNG DUY NHẤT (PHẢN HỒI 0MS)
+    draw_box(mem_dc, vol_panel_rc, s(4), pal.panel_bg, Some(pal.border));
+    let vol_enabled = snap.any_connected;
+    let glyph_col = if vol_enabled {
         pal.text_primary
     } else {
         pal.text_disabled
     };
 
-    draw_button_frame(
-        mem_dc,
-        prev_rc,
-        hover_zone == HitZone::MediaPrevBtn,
-        pressed_zone == HitZone::MediaPrevBtn,
-        !media_active,
-        &pal,
-        dpi,
-    );
-    draw_transport_glyph(mem_dc, prev_rc, TransportGlyph::Previous, glyph_col, dpi);
-
-    draw_button_frame(
-        mem_dc,
-        pp_rc,
-        hover_zone == HitZone::MediaPlayPauseBtn,
-        pressed_zone == HitZone::MediaPlayPauseBtn,
-        !media_active,
-        &pal,
-        dpi,
-    );
-    let pp_glyph = if snap.media.is_playing {
-        TransportGlyph::Pause
-    } else {
-        TransportGlyph::Play
-    };
-    draw_transport_glyph(mem_dc, pp_rc, pp_glyph, glyph_col, dpi);
-
-    draw_button_frame(
-        mem_dc,
-        next_rc,
-        hover_zone == HitZone::MediaNextBtn,
-        pressed_zone == HitZone::MediaNextBtn,
-        !media_active,
-        &pal,
-        dpi,
-    );
-    draw_transport_glyph(mem_dc, next_rc, TransportGlyph::Next, glyph_col, dpi);
-
-    if media_active {
-        hits.push(HitRect {
-            rect: prev_rc,
-            zone: HitZone::MediaPrevBtn,
-        });
-        hits.push(HitRect {
-            rect: pp_rc,
-            zone: HitZone::MediaPlayPauseBtn,
-        });
-        hits.push(HitRect {
-            rect: next_rc,
-            zone: HitZone::MediaNextBtn,
-        });
-    }
-
-    let track_title = if !media_active {
-        tr.media_idle.to_string()
-    } else if !snap.media.title.is_empty() && !snap.media.artist.is_empty() {
-        format!("{} - {}", snap.media.title, snap.media.artist)
-    } else if !snap.media.title.is_empty() {
-        snap.media.title.clone()
-    } else {
-        tr.media_ready.to_string()
-    };
-
-    SelectObject(mem_dc, HGDIOBJ(font_regular.0));
-    draw_text_str(
-        mem_dc,
-        &track_title,
-        RECT {
-            left: media_rc.left + s(10),
-            top: tbtn_y,
-            right: prev_rc.left - s(8),
-            bottom: tbtn_y + tbtn_h,
-        },
-        if media_active && !snap.media.title.is_empty() {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        },
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-
-    // Hàng dưới: Nút Loa Mute + Thanh trượt âm lượng riêng 0-100% + Số %
-    let vrow_y = media_rc.top + s(34);
     let vrow_h = s(22);
+    let vrow_y = vol_panel_rc.top + (vol_panel_h - vrow_h) / 2;
     let mute_rc = RECT {
-        left: media_rc.left + s(8),
+        left: vol_panel_rc.left + s(8),
         top: vrow_y,
-        right: media_rc.left + s(35),
+        right: vol_panel_rc.left + s(35),
         bottom: vrow_y + vrow_h,
     };
 
@@ -1870,27 +1630,21 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         mute_rc,
         hover_zone == HitZone::MuteBtn,
         pressed_zone == HitZone::MuteBtn,
-        !media_active,
+        !vol_enabled,
         &pal,
         dpi,
     );
-    draw_transport_glyph(
-        mem_dc,
-        mute_rc,
-        TransportGlyph::Speaker(snap.audio.user_muted),
-        glyph_col,
-        dpi,
-    );
+    draw_speaker_glyph(mem_dc, mute_rc, cur_muted, glyph_col, dpi);
     hits.push(HitRect {
         rect: mute_rc,
         zone: HitZone::MuteBtn,
     });
 
-    let pct_w = s(42);
+    let pct_w = s(44);
     let pct_rc = RECT {
-        left: media_rc.right - s(8) - pct_w,
+        left: vol_panel_rc.right - s(8) - pct_w,
         top: vrow_y,
-        right: media_rc.right - s(8),
+        right: vol_panel_rc.right - s(8),
         bottom: vrow_y + vrow_h,
     };
 
@@ -1904,9 +1658,9 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     draw_volume_slider(
         mem_dc,
         slider_rc,
-        snap.audio.volume,
-        snap.audio.user_muted,
-        media_active,
+        cur_vol,
+        cur_muted,
+        vol_enabled,
         &pal,
         dpi,
     );
@@ -1916,10 +1670,10 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     });
 
     SelectObject(mem_dc, HGDIOBJ(font_small.0));
-    let vol_txt = if snap.audio.user_muted {
+    let vol_txt = if cur_muted {
         tr.volume_muted.to_string()
     } else {
-        format!("{}%", (snap.audio.volume * 100.0).round() as i32)
+        format!("{}%", (cur_vol * 100.0).round() as i32)
     };
     draw_text_str(
         mem_dc,
@@ -1929,7 +1683,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 5. Ba dòng tùy chọn checkbox ở cuối cửa sổ
+    // 5. Hai dòng tùy chọn checkbox ở cuối cửa sổ
     let chk_sz = s(15);
     SelectObject(mem_dc, HGDIOBJ(font_regular.0));
 
@@ -1976,13 +1730,13 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
         opt2_rc.left,
         opt2_rc.top + (s(23) - chk_sz) / 2,
         chk_sz,
-        snap.global_hotkeys_enabled,
+        autostart_on,
         &pal,
         dpi,
     );
     draw_text_str(
         mem_dc,
-        tr.opt_global_hotkeys,
+        tr.opt_start_with_windows,
         RECT {
             left: opt2_rc.left + chk_sz + s(7),
             top: opt2_rc.top,
@@ -1994,38 +1748,6 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
     );
     hits.push(HitRect {
         rect: opt2_rc,
-        zone: HitZone::ToggleGlobalHotkeys,
-    });
-
-    let opt3_rc = RECT {
-        left: pad + s(2),
-        top: footer_top + s(50),
-        right: width - pad,
-        bottom: footer_top + s(73),
-    };
-    draw_checkbox(
-        mem_dc,
-        opt3_rc.left,
-        opt3_rc.top + (s(23) - chk_sz) / 2,
-        chk_sz,
-        autostart_on,
-        &pal,
-        dpi,
-    );
-    draw_text_str(
-        mem_dc,
-        tr.opt_start_with_windows,
-        RECT {
-            left: opt3_rc.left + chk_sz + s(7),
-            top: opt3_rc.top,
-            right: opt3_rc.right,
-            bottom: opt3_rc.bottom,
-        },
-        pal.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-    hits.push(HitRect {
-        rect: opt3_rc,
         zone: HitZone::ToggleStartupWin,
     });
 
@@ -2045,7 +1767,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC) {
             if let Some(app) = opt.as_mut() {
                 app.hit_rects = hits;
                 app.lang_btn_rect = lang_rc;
-                app.media_panel_rect = media_rc;
+                app.volume_panel_rect = vol_panel_rc;
                 app.slider_track_rect = slider_rc;
                 app.max_scroll = max_scroll;
                 app.scroll_offset = clamped_scroll;
